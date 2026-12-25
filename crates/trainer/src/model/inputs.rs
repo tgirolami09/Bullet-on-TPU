@@ -4,9 +4,18 @@ use bullet_compiler::{
     model::{ModelBuilder, ModelNode, Shape},
     tensor::DType,
 };
-use bullet_gpu::runtime::Gpu;
+use bullet_gpu::{buffer::PinnedBuffer, runtime::Gpu};
 
 use crate::run::{HostPool, PreparedBatchHost, Step};
+
+/// A host buffer's values, cut into consecutive slices of `chunk` values
+fn split_input<G: Gpu>(buf: &mut PinnedBuffer<G>, chunk: usize) -> Vec<InputSlice<'_>> {
+    match buf.dtype() {
+        DType::F32 => buf.as_mut_slice::<f32>().unwrap().chunks_mut(chunk).map(InputSlice::F32).collect(),
+        DType::I32 => buf.as_mut_slice::<i32>().unwrap().chunks_mut(chunk).map(InputSlice::I32).collect(),
+    }
+}
+
 pub struct ModelInputs<T> {
     inputs: T,
     names: Vec<String>,
@@ -71,8 +80,10 @@ pub enum InputSlice<'a> {
 pub type InputSlices<'a> = std::vec::IntoIter<InputSlice<'a>>;
 
 pub struct ModelInputsMapper<T> {
+    /// Maps a run of datapoints, in order on the calling thread, into slices covering exactly
+    /// those datapoints (one per input, in input order)
     #[allow(clippy::type_complexity)]
-    func: Arc<dyn Fn(&[T], Step, u8, InputSlices<'_>) + Send + Sync>,
+    func: Arc<dyn Fn(&[T], Step, InputSlices<'_>) + Send + Sync>,
     names: Vec<String>,
     specs: Vec<(DType, usize)>,
 }
@@ -93,29 +104,22 @@ impl<T: Send + Sync> ModelInputsMapper<T> {
         let mut specs = Vec::new();
         inp.append_specs(&mut specs);
 
-        let func = move |batch: &[T], step, threads: u8, mut bufs: InputSlices<'_>| {
-            let f = &f;
-            let chunk_size = batch.len().div_ceil(usize::from(threads.max(1)));
+        let func = move |data: &[T], step, mut bufs: InputSlices<'_>| {
+            if data.is_empty() {
+                return;
+            }
 
-            let chunks = inp.chunks(&mut bufs, chunk_size);
-
-            std::thread::scope(|s| {
-                let inputs = &inp;
-
-                for (data, chunk) in batch.chunks(chunk_size).zip(chunks) {
-                    s.spawn(move || {
-                        for (datapoint, slices) in data.iter().zip(inputs.slices(chunk)) {
-                            f(datapoint, step, slices);
-                        }
-                    });
-                }
-            });
+            let chunk = inp.chunks(&mut bufs, data.len()).next().unwrap();
+            for (datapoint, slices) in data.iter().zip(inp.slices(chunk)) {
+                f(datapoint, step, slices);
+            }
         };
 
         ModelInputsMapper { func: Arc::new(func), names: inputs.names.clone(), specs }
     }
 
-    /// Map the given data into pinned host buffers taken from `pool`
+    /// Map the given data into pinned host buffers taken from `pool`, splitting it evenly across
+    /// `threads` threads spawned for this call
     pub fn map<G: Gpu>(
         &self,
         pool: &Arc<HostPool<G>>,
@@ -123,24 +127,61 @@ impl<T: Send + Sync> ModelInputsMapper<T> {
         step: Step,
         threads: u8,
     ) -> Result<PreparedBatchHost<G>, G::Error> {
-        let mut bufs = self
-            .specs
-            .iter()
-            .map(|&(dtype, size)| pool.take(dtype, size * data.len()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut bufs = self.take_buffers(pool, data.len())?;
 
-        let slices = bufs
+        let chunk_size = data.len().div_ceil(usize::from(threads.max(1)));
+        let mut per_input = bufs
             .iter_mut()
-            .map(|buf| match buf.dtype() {
-                DType::F32 => InputSlice::F32(buf.as_mut_slice().unwrap()),
-                DType::I32 => InputSlice::I32(buf.as_mut_slice().unwrap()),
-            })
+            .zip(&self.specs)
+            .map(|(buf, &(_, size))| split_input(buf, size * chunk_size).into_iter())
             .collect::<Vec<_>>();
 
-        (self.func)(data, step, threads, slices.into_iter());
+        std::thread::scope(|s| {
+            for data in data.chunks(chunk_size) {
+                let slices = per_input.iter_mut().map(|chunks| chunks.next().unwrap()).collect::<Vec<_>>();
+                s.spawn(move || (self.func)(data, step, slices.into_iter()));
+            }
+        });
 
+        Ok(self.prepared(pool, bufs))
+    }
+
+    /// Map `data` in order on the calling thread into `slices`: one per input, in input order,
+    /// each `data.len()` times the input's per-datapoint size (see [`Self::specs`]).
+    pub fn map_into(&self, data: &[T], step: Step, slices: Vec<InputSlice<'_>>) {
+        for (slice, &(dtype, size)) in slices.iter().zip(&self.specs) {
+            let len = match slice {
+                InputSlice::F32(x) => {
+                    assert!(dtype == DType::F32, "Expected an F32 slice");
+                    x.len()
+                }
+                InputSlice::I32(x) => {
+                    assert!(dtype == DType::I32, "Expected an I32 slice");
+                    x.len()
+                }
+            };
+            assert_eq!(len, size * data.len(), "Input slice has the wrong length");
+        }
+        assert_eq!(slices.len(), self.specs.len());
+
+        (self.func)(data, step, slices.into_iter())
+    }
+
+    /// Host buffers (from `pool`) for a batch of `count` datapoints, in input order.
+    /// Their contents are unspecified until mapped into.
+    pub fn take_buffers<G: Gpu>(&self, pool: &HostPool<G>, count: usize) -> Result<Vec<PinnedBuffer<G>>, G::Error> {
+        self.specs.iter().map(|&(dtype, size)| pool.take(dtype, size * count)).collect()
+    }
+
+    /// A batch made of buffers from [`Self::take_buffers`], in input order.
+    pub fn prepared<G: Gpu>(&self, pool: &Arc<HostPool<G>>, bufs: Vec<PinnedBuffer<G>>) -> PreparedBatchHost<G> {
         let inputs = self.names.iter().cloned().zip(bufs).collect();
-        Ok(PreparedBatchHost::new(pool.clone(), inputs))
+        PreparedBatchHost::new(pool.clone(), inputs)
+    }
+
+    /// (dtype, values per datapoint) of each input's host buffer, in input order
+    pub fn specs(&self) -> &[(DType, usize)] {
+        &self.specs
     }
 
     pub fn names(&self) -> &[String] {

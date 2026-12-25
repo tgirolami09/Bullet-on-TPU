@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     mem,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use bullet_compiler::tensor::DType;
@@ -101,6 +104,38 @@ impl<G: Gpu> HostPool<G> {
 
         value.set_size(size)?;
         Ok(value)
+    }
+
+    /// Allocate `count` buffers for each (dtype, size) in `specs` with `threads` threads and add
+    /// them to the pool, so that the first batches do not each pay for allocating and zeroing
+    /// their buffers on the thread that needs them.
+    pub fn prefill(&self, specs: &[(DType, usize)], count: usize, threads: usize) -> Result<(), G::Error> {
+        let jobs = (0..count).flat_map(|_| specs.iter().copied()).collect::<Vec<_>>();
+        let next = AtomicUsize::new(0);
+        let made = Mutex::new(Vec::new());
+        let error = Mutex::new(None);
+
+        std::thread::scope(|s| {
+            for _ in 0..threads.clamp(1, jobs.len().max(1)) {
+                s.spawn(|| {
+                    while let Some(&(dtype, size)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        match PinnedBuffer::zeroed(&self.device, dtype, size.next_power_of_two()) {
+                            Ok(buf) => made.lock().unwrap().push(buf),
+                            Err(e) => {
+                                *error.lock().unwrap() = Some(format!("{e:?}"));
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        for buf in made.into_inner().unwrap() {
+            self.give(buf);
+        }
+
+        error.into_inner().unwrap().map_or(Ok(()), |e| Err(e.into()))
     }
 
     fn give(&self, value: PinnedBuffer<G>) {

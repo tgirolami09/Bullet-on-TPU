@@ -1,16 +1,14 @@
 //use acyclib::{graph::builder::Affine, trainer::logger};
 //use bullet_cuda_backend::CudaMarker;
+use bullet_lib::game::outputs::MaterialCount;
+use bullet_lib::value::loader::ViriBinpackLoader;
 use bullet_lib::{
-    game::inputs::{ChessBucketsMirrored, SparseInputType, get_num_buckets},
-    trainer::{
-        schedule::{
-            lr::{self, LrScheduler},
-            wdl
-        },
+    game::inputs::{ChessBucketsMirrored, SparseInputType},
+    trainer::schedule::{
+        lr::{self, LrScheduler},
+        wdl,
     },
-    value::{
-        save::save_to_checkpoint,
-    },
+    value::save::save_to_checkpoint,
 };
 use bullet_trainer::{
     model::{InitSettings, ModelDefinition, ModelEvaluator, ModelInputs, ModelWeights, SavedFormat},
@@ -19,10 +17,8 @@ use bullet_trainer::{
         adam::{AdamW, AdamWParams},
     },
     reader::ReadMapLoader,
-    run::{DefaultDevice, TrainingSchedule, TrainingSteps, train},
+    run::{DefaultDevice, HostPool, TrainingSchedule, TrainingSteps, train},
 };
-use bullet_lib::value::loader::ViriBinpackLoader;
-use bullet_lib::game::outputs::MaterialCount;
 use viriformat::dataformat::Filter;
 mod inputs;
 
@@ -40,11 +36,9 @@ const SUPERBATCHES_STAGE0: usize = 500;
 const SUPERBATCHES_STAGE1: usize = 100;
 
 const OUTPUT_BUCKETS: usize = 8;
-const INPUT_BUCKETS: usize = get_num_buckets(&BUCKET_LAYOUT);
 
 const Q0: i16 = 255;
 const Q1: i16 = 128;
-const Q: i16 = 64;
 
 const FT_SHIFT: usize = 8;
 const FT_SHIFT_SCALE: f32 = Q0 as f32 / ((1 << FT_SHIFT) as f32);
@@ -149,7 +143,7 @@ fn main() {
         SavedFormat::id("l3/b"),
     ];
 
-    let reader = ViriBinpackLoader::new(DATA_PATH, 8192, 16, Filter{min_ply: 8, ..Default::default()});
+    let reader = ViriBinpackLoader::new(DATA_PATH, 8192, 16, Filter { min_ply: 8, ..Default::default() });
 
     let params = (&inputs, &pp, psqt, output_buckets);
 
@@ -190,7 +184,7 @@ fn main() {
         1,
         SUPERBATCHES_STAGE1,
         lr::LinearDecayLR { initial_lr: 1e-5, final_lr: 1e-7, final_superbatch: SUPERBATCHES_STAGE1 }.boxed(),
-        inputs::make_inputs_mapper(params, wdl::ConstantWDL { value:1.0 }),
+        inputs::make_inputs_mapper(params, wdl::ConstantWDL { value: 1.0 }),
     );
 
     /*let schedule = TrainingSchedule {
@@ -213,6 +207,7 @@ fn main() {
 
     evaluator.load_device_weights(optimiser.weights()).unwrap();
     let evaluator_mapper = inputs::make_inputs_mapper(params, wdl::ConstantWDL { value: 0.0 });
+    let pool = HostPool::new(device.clone());
 
     for fen in [
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -292,7 +287,7 @@ fn main() {
         "7K/r2R3b/1Q6/8/2q5/1nPB2k1/N3p3/8 w - - 0 1",
     ] {
         let pos = format!("{fen} | 0 | 0.0").parse().unwrap();
-        let inputs = evaluator_mapper.map(&[pos], Default::default(), 1).to_device(&device).unwrap();
+        let inputs = evaluator_mapper.map(&pool, &[pos], Default::default(), 1).unwrap().to_device(&device).unwrap();
         let output = evaluator.evaluate(&inputs).unwrap().get("output").unwrap();
         let [value] = output.to_host().unwrap().f32()[..] else { panic!() };
         println!("FEN: {fen}");
