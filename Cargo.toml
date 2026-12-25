@@ -13,10 +13,12 @@ members = [
     "crates/compiler",
     "crates/gpu",
     "crates/trainer",
+    "crates/tpu",
     "crates/utils",
 ]
 
 [workspace.dependencies]
 bullet-compiler = { path = "crates/compiler", version = "0.1.0" }
 bullet-gpu = { path = "crates/gpu", version = "0.1.0" }
+bullet-tpu = { path = "crates/tpu", version = "0.1.0" }
 bullet-trainer = { path = "crates/trainer", version = "0.1.0" }

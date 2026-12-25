@@ -1,0 +1,24 @@
+[package]
+name = "bullet-tpu"
+version = "0.1.0"
+authors = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+readme = { workspace = true }
+rust-version = { workspace = true }
+edition = { workspace = true }
+description = "TPU (PJRT/XLA) training backend for bullet"
+
+[dependencies]
+bullet-compiler = { workspace = true }
+bullet-gpu = { workspace = true }
+bullet-trainer = { workspace = true }
+libloading = "0.8"
+
+[dev-dependencies]
+bullet_lib = { path = "../bullet_lib" }
+viriformat = "2.0.1"
+
+[[example]]
+name = "tpu-prune"
+path = "../../examples/advanced/tpu_prune.rs"

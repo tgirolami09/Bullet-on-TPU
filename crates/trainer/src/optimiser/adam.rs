@@ -74,6 +74,7 @@ pub struct AdamW<G: Gpu> {
     momentum: Arc<Buffer<G>>,
     velocity: Arc<Buffer<G>>,
     op: CompiledKernel<G>,
+    params: AdamWParams,
 }
 
 impl<G: Gpu> AdamW<G> {
@@ -103,6 +104,7 @@ impl<G: Gpu> OptimiserState<G> for AdamW<G> {
             momentum: Buffer::from_host(device, &TValue::zeros(DType::F32, size))?,
             velocity: Buffer::from_host(device, &TValue::zeros(DType::F32, size))?,
             op,
+            params: default_params,
         })
     }
 
@@ -162,6 +164,11 @@ impl<G: Gpu> OptimiserState<G> for AdamW<G> {
         let size = self.momentum.size();
         let device = self.momentum.device();
         self.op = params.build(size, device.props()).unwrap().compile(device)?;
+        self.params = params;
         Ok(())
+    }
+
+    fn adamw_params(&self) -> Option<AdamWParams> {
+        Some(self.params)
     }
 }

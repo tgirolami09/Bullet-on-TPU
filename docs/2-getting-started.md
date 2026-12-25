@@ -32,6 +32,14 @@ This does **not** require CUDA or HIP.
 
 ### Backends
 
+#### TPU
+
+For Google TPUs (Linux only).
+
+- Enable the `tpu` feature, alone: it cannot be combined with a GPU backend
+- Install the `libtpu` Python package, or set `BULLET_PJRT_PLUGIN` to the path of `libtpu.so`
+- See the [README](../README.md) for what is supported
+
 #### CUDA
 
 For users with NVIDIA GPUs.

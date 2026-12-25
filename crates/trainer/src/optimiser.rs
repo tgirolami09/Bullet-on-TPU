@@ -83,6 +83,11 @@ pub trait OptimiserState<G: Gpu>: Sized {
     fn write_to_checkpoint(map: &BTreeMap<String, &Self>, path: &str) -> Result<(), G::Error>;
 
     fn set_params(&mut self, params: Self::Params) -> Result<(), G::Error>;
+
+    /// Current parameters if this is AdamW, the only optimiser the TPU backend implements
+    fn adamw_params(&self) -> Option<adam::AdamWParams> {
+        None
+    }
 }
 
 pub struct Optimiser<G: Gpu, S: OptimiserState<G>> {
@@ -203,6 +208,16 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
 
     pub fn set_params_for_weight(&mut self, id: &str, params: S::Params) {
         self.state.get_mut(id).unwrap().set_params(params).unwrap();
+    }
+
+    /// Current parameters of a weight if the optimiser is AdamW
+    pub fn adamw_params(&self, id: &str) -> Option<adam::AdamWParams> {
+        self.state.get(id).unwrap().adamw_params()
+    }
+
+    /// Whether any additional updates were added with `add_pre_update` or `add_post_update`
+    pub fn has_additional_updates(&self) -> bool {
+        !self.pre_update.is_empty() || !self.post_update.is_empty()
     }
 
     pub fn set_params(&mut self, params: S::Params) {

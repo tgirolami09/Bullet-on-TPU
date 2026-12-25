@@ -3,6 +3,11 @@ pub use bullet_compiler::model::{Affine, InitSettings, ModelBuilder, ModelNode, 
 #[cfg(all(feature = "metal", any(feature = "cuda", feature = "rocm")))]
 compile_error!("The 'metal' feature cannot be enabled at the same time as 'cuda' or 'rocm'. Choose one GPU backend.");
 
+#[cfg(all(feature = "tpu", any(feature = "cuda", feature = "rocm", feature = "metal")))]
+compile_error!("The 'tpu' feature cannot be enabled at the same time as a GPU backend.");
+
+// With the `tpu` feature the model lives in host memory (the mock GPU) between training runs, and
+// `ValueTrainer` hands it to `bullet-tpu` for the work.
 #[cfg(feature = "cuda")]
 pub type ExecutionContext = bullet_gpu::runtime::cuda::Cuda;
 

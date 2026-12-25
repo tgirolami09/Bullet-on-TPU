@@ -1,16 +1,26 @@
 pub(crate) mod builder;
 pub mod loader;
 pub mod save;
+#[cfg(feature = "tpu")]
+mod tpu;
 
 use std::cell::RefCell;
 
 pub use builder::{NoOutputBuckets, ValueTrainerBuilder};
+#[cfg(not(feature = "tpu"))]
 use bullet_compiler::tensor::TValue;
+#[cfg(feature = "tpu")]
+use bullet_tpu::{save_to_checkpoint, train};
 use bullet_trainer::{
-    model::{ModelEvaluator, ModelInputs, ModelInputsMapper, SavedFormat},
+    model::{ModelInputs, ModelInputsMapper, SavedFormat},
     optimiser::{Optimiser, OptimiserState},
     reader::{DataReader, ReadMapLoader},
     run::{self, HostPool, Step, logger},
+};
+#[cfg(not(feature = "tpu"))]
+use {
+    bullet_trainer::{model::ModelEvaluator, run::train},
+    save::save_to_checkpoint,
 };
 
 use crate::{
@@ -29,7 +39,10 @@ use loader::LoadableDataType;
 pub struct ValueTrainer<Opt: OptimiserState<ExecutionContext>, Inp: SparseInputType, Out> {
     pub optimiser: Optimiser<ExecutionContext, Opt>,
     state: ValueTrainerState<Inp, Out>,
+    #[cfg(not(feature = "tpu"))]
     evaluator: Option<ModelEvaluator<ExecutionContext>>,
+    #[cfg(feature = "tpu")]
+    evaluator: Option<bullet_tpu::Evaluator>,
 }
 
 type B<I> = fn(&<I as SparseInputType>::RequiredDataType, f32) -> f32;
@@ -175,8 +188,13 @@ where
         let mut loss_sum = 0.0;
         let mut ticks_since_last = 0.0;
 
-        run::train(
-            &mut self.optimiser,
+        #[cfg(not(feature = "tpu"))]
+        let optimiser = &mut self.optimiser;
+        #[cfg(feature = "tpu")]
+        let optimiser = &mut tpu::to_device(&self.optimiser);
+
+        train(
+            optimiser,
             run::TrainingSchedule { steps, log_rate: 128, lr_schedule: lr_scheduler.boxed() },
             dataloader,
             |_, step, error| {
@@ -198,7 +216,7 @@ where
                     let name = format!("{}-{superbatch}", schedule.net_id);
                     let path = format!("{}/{name}", settings.output_directory);
                     std::fs::create_dir(path.as_str()).unwrap_or(());
-                    save::save_to_checkpoint(trainer, &saved_format, &path);
+                    save_to_checkpoint(trainer, &saved_format, &path);
                     save::write_losses(&format!("{path}/log.txt"), &error_record.borrow());
 
                     println!("Saved [{}]", logger::ansi(name, 31));
@@ -206,6 +224,9 @@ where
             },
         )
         .unwrap();
+
+        #[cfg(feature = "tpu")]
+        tpu::to_host(optimiser, &mut self.optimiser);
     }
 
     pub fn eval_raw_output(&mut self, fen: &str) -> Vec<f32>
@@ -218,19 +239,25 @@ where
         let pool = HostPool::new(self.optimiser.device());
         let host_data = mapper.map(&pool, &[pos], Step::default(), 1).unwrap();
 
-        let device_data = host_data.to_device(&self.optimiser.device()).unwrap();
+        #[cfg(feature = "tpu")]
+        return tpu::evaluate(&mut self.evaluator, &self.optimiser, &host_data);
 
-        if self.evaluator.is_none() {
-            let mut evaluator = ModelEvaluator::new(self.optimiser.definition(), self.optimiser.device()).unwrap();
-            evaluator.load_device_weights(self.optimiser.weights()).unwrap();
-            self.evaluator = Some(evaluator);
+        #[cfg(not(feature = "tpu"))]
+        {
+            let device_data = host_data.to_device(&self.optimiser.device()).unwrap();
+
+            if self.evaluator.is_none() {
+                let mut evaluator = ModelEvaluator::new(self.optimiser.definition(), self.optimiser.device()).unwrap();
+                evaluator.load_device_weights(self.optimiser.weights()).unwrap();
+                self.evaluator = Some(evaluator);
+            }
+
+            let outputs = self.evaluator.as_mut().unwrap().evaluate(&device_data).unwrap();
+
+            let output = outputs.get("output").unwrap().clone();
+            let TValue::F32(output) = output.to_host().unwrap() else { panic!() };
+            output
         }
-
-        let outputs = self.evaluator.as_mut().unwrap().evaluate(&device_data).unwrap();
-
-        let output = outputs.get("output").unwrap().clone();
-        let TValue::F32(output) = output.to_host().unwrap() else { panic!() };
-        output
     }
 
     pub fn eval(&mut self, fen: &str) -> f32

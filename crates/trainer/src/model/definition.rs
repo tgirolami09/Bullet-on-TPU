@@ -30,6 +30,7 @@ impl ModelFunctionDefinition {
     }
 }
 
+#[derive(Clone)]
 pub struct ModelDefinition {
     ir: ModelIR,
     loss: Option<NodeId>,
