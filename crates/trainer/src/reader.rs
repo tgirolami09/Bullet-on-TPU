@@ -189,6 +189,7 @@ impl<D> Job<'_, D> {
                 match out.dtype {
                     DType::F32 => InputSlice::F32(std::slice::from_raw_parts_mut(out.ptr.cast(), out.len)),
                     DType::I32 => InputSlice::I32(std::slice::from_raw_parts_mut(out.ptr.cast(), out.len)),
+                    DType::F16 | DType::Bf16 => unimplemented!(),
                 }
             })
             .collect();
@@ -300,6 +301,7 @@ fn map_pipelined<'a, G: Gpu, D: Send + Sync + 'a, F: FnMut(PreparedBatchHost<G>)
                     let base = match dtype {
                         DType::F32 => buf.as_mut_slice::<f32>().unwrap().as_mut_ptr().cast::<u8>(),
                         DType::I32 => buf.as_mut_slice::<i32>().unwrap().as_mut_ptr().cast::<u8>(),
+                        DType::F16 | DType::Bf16 => unimplemented!(),
                     };
                     (dtype, base, size)
                 })

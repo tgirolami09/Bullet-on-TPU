@@ -217,6 +217,7 @@ pub(crate) fn upload_batch(
                                 list.push(match dtype {
                                     DType::F32 => client.buffer_from_host(&buf.as_slice::<f32>().unwrap()[range], r),
                                     DType::I32 => client.buffer_from_host(&buf.as_slice::<i32>().unwrap()[range], r),
+                                    _ => Err(format!("Input {name} has unsupported type {dtype:?}")),
                                 }?);
                             }
                             InputArg::Planned(name) => {
@@ -242,7 +243,7 @@ pub fn train(
     optimiser: &mut Optimiser,
     schedule: TrainingSchedule,
     dataloader: impl DataLoader,
-    mut batch_callback: impl FnMut(&mut Optimiser, Step, f32),
+    mut batch_callback: impl FnMut(Step, f32),
     mut superbatch_callback: impl FnMut(&mut Optimiser, Step),
 ) -> Result<()> {
     let timer = Instant::now();
@@ -257,6 +258,10 @@ pub fn train(
         || steps.start_superbatch > steps.end_superbatch
     {
         return Err("Invalid schedule".into());
+    }
+
+    if schedule.track_grad_norms {
+        return Err("Tracking gradient norms is not supported on TPU".into());
     }
 
     logger::clear_colours();
@@ -294,8 +299,8 @@ pub fn train(
     }
 
     // Steps are pipelined: batch N+1 is prepared and launched while step N runs, and step N's
-    // loss is then collected. `batch_callback` therefore sees the optimiser up to one step
-    // ahead; superbatch ends are synchronised so `superbatch_callback` sees exact weights.
+    // loss is then collected. As in bullet, `batch_callback` is therefore not given the optimiser,
+    // and superbatch ends are synchronised so `superbatch_callback` sees exact weights.
     let mut pending: Option<(PendingStep, Step, f32)> = None;
 
     macro_rules! complete {
@@ -322,7 +327,7 @@ pub fn train(
                 logger::report_superbatch_progress(done, &superbatch_timer, (done.batch() + 1) * steps.batch_size);
             }
 
-            batch_callback(optimiser, done, error);
+            batch_callback(done, error);
 
             if done.batch() == done.batches_per_superbatch() - 1 {
                 let error = running_loss / steps.batches_per_superbatch as f32;

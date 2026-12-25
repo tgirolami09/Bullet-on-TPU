@@ -107,6 +107,7 @@ impl Evaluator {
                 let b = match buf.dtype() {
                     bullet_compiler::tensor::DType::F32 => client.buffer_from_host(buf.as_slice::<f32>().unwrap(), 0),
                     bullet_compiler::tensor::DType::I32 => client.buffer_from_host(buf.as_slice::<i32>().unwrap(), 0),
+                    dtype => Err(format!("Input {name} has unsupported type {dtype:?}")),
                 }?;
                 owned.push(b);
             }

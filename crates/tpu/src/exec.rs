@@ -162,6 +162,8 @@ impl IrProgram {
 pub fn upload(client: &Arc<Client>, value: &TValue, device: usize) -> Result<Buffer> {
     match value {
         TValue::F32(x) => client.buffer_from_host(x, device),
+        TValue::F16(x) => client.buffer_from_host(x, device),
+        TValue::Bf16(x) => client.buffer_from_host(x, device),
         TValue::I32(x) => client.buffer_from_host(x, device),
     }
 }
@@ -169,6 +171,8 @@ pub fn upload(client: &Arc<Client>, value: &TValue, device: usize) -> Result<Buf
 pub fn download(buf: &Buffer) -> Result<TValue> {
     Ok(match buf.element_type() {
         crate::pjrt::ElementType::F32 => TValue::F32(buf.to_vec()?),
+        crate::pjrt::ElementType::F16 => TValue::F16(buf.to_vec()?),
+        crate::pjrt::ElementType::Bf16 => TValue::Bf16(buf.to_vec()?),
         crate::pjrt::ElementType::I32 => TValue::I32(buf.to_vec()?),
     })
 }

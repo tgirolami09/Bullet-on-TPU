@@ -64,9 +64,10 @@ fn main() {
                 },
                 lr_schedule,
                 log_rate: 128,
+                track_grad_norms: false,
             },
             ReadMapLoader::new(reader.clone(), mapper, map_threads),
-            |_, _, _| {},
+            |_, _| {},
             |optimiser, step| {
                 let superbatch = step.superbatch();
                 if superbatch.is_multiple_of(SAVE_RATE) || superbatch == step.final_superbatch() {

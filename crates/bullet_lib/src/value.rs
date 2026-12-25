@@ -195,9 +195,9 @@ where
 
         train(
             optimiser,
-            run::TrainingSchedule { steps, log_rate: 128, lr_schedule: lr_scheduler.boxed() },
+            run::TrainingSchedule { steps, log_rate: 128, lr_schedule: lr_scheduler.boxed(), track_grad_norms: false },
             dataloader,
-            |_, step, error| {
+            |step, error| {
                 loss_sum += error;
                 ticks_since_last += 1.0;
 

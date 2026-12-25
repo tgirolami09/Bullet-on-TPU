@@ -50,7 +50,7 @@ impl<G: Gpu> PreparedBatchHost<G> {
         let mut syncs = Vec::new();
 
         for (id, tensor) in tensors {
-            let value = self.inputs.get(id).ok_or("Missing input!".into())?;
+            let value = self.inputs.get(id).ok_or_else(|| "Missing input!".into())?;
             syncs.push(tensor.copy_from_pinned_async(stream, value)?);
         }
 
@@ -138,7 +138,7 @@ impl<G: Gpu> HostPool<G> {
         error.into_inner().unwrap().map_or(Ok(()), |e| Err(e.into()))
     }
 
-    fn give(&self, value: PinnedBuffer<G>) {
+    pub(super) fn give(&self, value: PinnedBuffer<G>) {
         self.free.lock().unwrap().entry((value.dtype(), value.capacity())).or_default().push(value);
     }
 }

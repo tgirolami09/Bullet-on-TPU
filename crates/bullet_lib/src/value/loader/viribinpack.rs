@@ -13,7 +13,7 @@ use super::rng::seeded_rng;
 
 use bullet_trainer::reader::DataReader;
 use rand::rngs::ThreadRng;
-use viriformat::chess::piece::{Colour, PieceType};
+use viriformat::chess::{piece::Colour, squareset::SquareSet};
 pub use viriformat::{
     chess::{board::Board, chessmove::Move},
     dataformat::{Filter, Game, WDL},
@@ -313,100 +313,76 @@ fn convert_buffer(
     });
 }
 
-/// Positions of `game` that pass `filter`, appended to `buffer`.
-///
-/// Produces exactly what viriformat's `Game::splat_to_bulletformat(_with_filter_callback)`
-/// produces, but converts boards without allocating:
-/// `bulletformat::ChessBoard::from_raw` builds an error `String` for every piece it looks up,
-/// which made the allocator the largest cost of reading.
 fn parse_into_buffer(game: &Game, buffer: &mut Vec<ChessBoard>, filter: &ViriFilter) {
     match filter {
         ViriFilter::Builtin(filter) => {
-            splat(game, buffer, |mv, eval, board, outcome, rng| filter.should_filter(mv, eval, board, outcome, rng))
+            splat(
+                game,
+                |board| buffer.push(board),
+                |mv, eval, board, outcome, rng| filter.should_filter(mv, eval, board, outcome, rng),
+            );
         }
-        ViriFilter::Custom(filter) => splat(game, buffer, |mv, eval, board, wdl, _| {
-            !filter(
-                board,
-                mv,
-                eval as i16,
-                match wdl {
-                    WDL::Win => 1.0,
-                    WDL::Draw => 0.5,
-                    WDL::Loss => 0.0,
+        ViriFilter::Custom(filter) => {
+            splat(
+                game,
+                |board| buffer.push(board),
+                |mv, eval, board, wdl, _| {
+                    !filter(
+                        board,
+                        mv,
+                        eval as i16,
+                        match wdl {
+                            WDL::Win => 1.0,
+                            WDL::Draw => 0.5,
+                            WDL::Loss => 0.0,
+                        },
+                    )
                 },
-            )
-        }),
+            );
+        }
     }
 }
 
-/// `Game::splat_to_bulletformat_with_filter_callback`, converting with [`to_bulletformat`].
 fn splat(
     game: &Game,
-    buffer: &mut Vec<ChessBoard>,
+    mut callback: impl FnMut(ChessBoard),
     mut should_filter: impl FnMut(Move, i32, &Board, WDL, &mut ThreadRng) -> bool,
 ) {
     let mut rng = rand::rng();
     let (mut board, _, wdl, _) = game.initial_position.unpack();
     let outcome = WDL::from_packed(wdl);
 
+    // record all the positions that pass the filter.
     for (mv, eval) in &game.moves {
         let eval = eval.get();
         if !should_filter(*mv, i32::from(eval), &board, outcome, &mut rng) {
-            buffer.push(to_bulletformat(&board, wdl, eval));
+            callback(convert(&board, wdl, eval));
         }
         board.make_move_simple(*mv);
     }
 }
 
-/// `Board::to_bulletformat` (that is, `bulletformat::ChessBoard::from_raw`) without allocating.
-/// Panics where that returns an error (a square with a colour but no piece).
-fn to_bulletformat(board: &Board, wdl: u8, eval: i16) -> ChessBoard {
-    let layout = &board.pieces;
-    let mut bbs = [
-        layout.occupied_co(Colour::White).inner(),
-        layout.occupied_co(Colour::Black).inner(),
-        layout.of_type(PieceType::Pawn).inner(),
-        layout.of_type(PieceType::Knight).inner(),
-        layout.of_type(PieceType::Bishop).inner(),
-        layout.of_type(PieceType::Rook).inner(),
-        layout.of_type(PieceType::Queen).inner(),
-        layout.of_type(PieceType::King).inner(),
-    ];
-    let mut score = eval;
-    let mut result = f32::from(wdl) / 2.0;
-
-    if board.turn() != Colour::White {
-        for bb in bbs.iter_mut() {
-            *bb = bb.swap_bytes();
-        }
-        bbs.swap(0, 1);
-        score = -score;
-        result = 1.0 - result;
-    }
-
-    let occ = bbs[0] | bbs[1];
-    let mut pcs = [0u8; 16];
-    let mut idx = 0;
-    let mut occ2 = occ;
-    while occ2 > 0 {
-        let sq = occ2.trailing_zeros();
-        let bit = 1u64 << sq;
-        occ2 &= occ2 - 1;
-
-        let colour = u8::from((bit & bbs[1]) > 0) << 3;
-        let piece = bbs.iter().skip(2).position(|bb| bit & bb > 0).expect("No Piece Found!");
-        let pc = colour | piece as u8;
-        pcs[idx / 2] |= pc << (4 * (idx & 1));
-        idx += 1;
+fn convert(board: &Board, wdl: u8, eval: i16) -> ChessBoard {
+    let stm = board.turn();
+    let occ = board.pieces.occupied().inner();
+    let (occ, score, result) = match stm {
+        Colour::White => (occ, eval, wdl),
+        Colour::Black => (occ.swap_bytes(), -eval, 2 - wdl),
+    };
+    let mut pcs = [0; 16];
+    for (i, sq) in SquareSet::from_inner(occ).iter().enumerate() {
+        let piece = board.piece_array[sq.relative_to(stm)].unwrap();
+        let colour = u8::from(piece.colour() != stm) << 3;
+        pcs[i / 2] |= (colour | piece.piece_type().inner()) << (4 * (i & 1));
     }
 
     ChessBoard {
         occ,
         pcs,
         score,
-        result: (2.0 * result) as u8,
-        ksq: (bbs[0] & bbs[7]).trailing_zeros() as u8,
-        opp_ksq: (bbs[1] & bbs[7]).trailing_zeros() as u8 ^ 56,
+        result,
+        ksq: board.king_sq(stm).relative_to(stm).inner(),
+        opp_ksq: board.king_sq(stm.flip()).relative_to(stm.flip()).inner(),
         extra: [0; 3],
     }
 }
@@ -532,7 +508,7 @@ mod tests {
                 for wdl in 0..3 {
                     let eval = (rand() % 4001) as i16 - 2000;
                     let expected = board.to_bulletformat(wdl, eval).unwrap();
-                    assert_eq!(to_bulletformat(&board, wdl, eval), expected);
+                    assert_eq!(convert(&board, wdl, eval), expected);
                     checked += 1;
                 }
                 let moves = board.legal_moves();

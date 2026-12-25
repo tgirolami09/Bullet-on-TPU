@@ -7,7 +7,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use bullet_compiler::tensor::{
-    DType, DValue, IRBuilder, TNode, TValue, TensorIR,
+    DType, DValue, IRBuilder, TNode, TValue, TensorIR, bf16, f16,
     operation::{
         CABinary, Matmul, MatrixLayout, Select, SelectPad, SparseMatmul, SparseMatmulBwd, SparseMatmulBwdMulti, Unary,
     },
@@ -49,6 +49,8 @@ fn random_inputs(
         let ty = ir.get_node(id).unwrap().ty();
         let v = match ty.dtype() {
             DType::F32 => TValue::F32((0..ty.size().get()).map(|_| rng.f32()).collect()),
+            DType::F16 => TValue::F16((0..ty.size().get()).map(|_| f16::from_f32(rng.f32())).collect()),
+            DType::Bf16 => TValue::Bf16((0..ty.size().get()).map(|_| bf16::from_f32(rng.f32())).collect()),
             DType::I32 => TValue::I32(ints.get(&id).cloned().expect("integer inputs must be given")),
         };
         inputs.insert(id, v);
@@ -78,6 +80,11 @@ fn compare(name: &str, expected: &TValue, actual: &TValue, tol: f32) -> Option<S
             let bad = e.iter().zip(a).position(|(x, y)| x != y);
             println!("{name}: {}", if bad.is_some() { "integer mismatch" } else { "exact" });
             bad.map(|i| format!("{name}[{i}]: expected {}, got {}", e[i], a[i]))
+        }
+        (TValue::F16(_), TValue::F16(_)) | (TValue::Bf16(_), TValue::Bf16(_)) => {
+            let bad = (0..expected.size()).find(|&i| expected.read(i) != actual.read(i));
+            println!("{name}: {}", if bad.is_some() { "half precision mismatch" } else { "exact" });
+            bad.map(|i| format!("{name}[{i}]: expected {}, got {}", expected.read(i), actual.read(i)))
         }
         _ => Some(format!("{name}: dtype mismatch")),
     }
@@ -177,6 +184,40 @@ fn shapes() {
     ];
     let ir = b.build(&outs);
     check(&client, "shapes", ir, 1e-6);
+}
+
+/// Casts, constants and indexing ops on `f16` and `bf16`, the ones bullet supports for them.
+#[test]
+fn half_precision() {
+    let Some(client) = client() else { return };
+
+    let (batch, inner, divisor) = (6usize, 4usize, 2usize);
+    for (dtype, fill) in
+        [(DType::F16, DValue::F16(f16::from_f32(0.5))), (DType::Bf16, DValue::Bf16(bf16::from_f32(0.5)))]
+    {
+        let b = IRBuilder::default();
+        let x = b.add_input(batch * inner, DType::F32);
+        let h = b.add_input(batch * inner, dtype);
+        let idx = b.add_input(batch, DType::I32);
+        let sel = Select { dtype, batch: batch.into(), inner: inner.into(), divisor: divisor.into() };
+        let pad = SelectPad { dtype, batch: batch.into(), inner: (inner * divisor).into(), divisor: divisor.into() };
+        let outs = vec![
+            x.unary(Unary::Cast(dtype)).unwrap(),
+            h.unary(Unary::Cast(DType::F32)).unwrap(),
+            b.scalar(fill, 5),
+            h.broadcast([2, 12], 1, 5).unwrap(),
+            h.slice([2, 3, 4], 1, 1, 3).unwrap(),
+            h.pad([2, 3, 4], 1, 2, 1, fill).unwrap(),
+            b.add_op([h, idx], sel).unwrap()[0],
+            b.add_op([h, idx], pad).unwrap()[0],
+        ];
+        let ir = b.build(&outs);
+
+        let mut rng = Rng(9);
+        let ints = BTreeMap::from([(idx.node(), (0..batch).map(|_| rng.below(divisor) as i32).collect())]);
+        let inputs = random_inputs(&ir, &mut rng, &ints);
+        check_with(&client, &format!("{dtype:?}"), &ir, &inputs, 0.0);
+    }
 }
 
 #[test]

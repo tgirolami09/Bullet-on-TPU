@@ -72,7 +72,7 @@ struct Reference {
 impl Reference {
     fn step(&mut self, batch: &BTreeMap<String, TValue>, batch_size: usize, lr: f32) -> f32 {
         let defn = common::prune_definition();
-        let (func, gmap) = defn.lower_backward(&Default::default(), batch_size).unwrap();
+        let (func, gmap, _) = defn.lower_backward(&Default::default(), batch_size, false, false).unwrap();
         let mut inputs = BTreeMap::new();
         for (mid, (name, _)) in defn.ir().weights() {
             inputs.insert(*func.map().get(mid).unwrap(), self.w.get(name).values.clone());

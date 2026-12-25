@@ -30,6 +30,7 @@ What is supported:
 
 If your script uses `bullet-trainer` directly instead of `ValueTrainerBuilder`, use the `bullet-tpu` crate the same way.
 [`tpu_prune.rs`](examples/advanced/tpu_prune.rs) is the TPU version of [`prune.rs`](examples/advanced/prune.rs).
+`track_grad_norms` must stay `false` there: gradient norms are not computed on TPU.
 
 ## Options
 

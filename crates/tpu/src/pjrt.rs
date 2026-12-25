@@ -12,6 +12,8 @@ use std::{
     sync::Arc,
 };
 
+use bullet_compiler::tensor::{bf16, f16};
+
 use crate::pjrt_sys::*;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -154,6 +156,8 @@ impl Api {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementType {
     F32,
+    F16,
+    Bf16,
     I32,
 }
 
@@ -161,12 +165,17 @@ impl ElementType {
     fn raw(self) -> PJRT_Buffer_Type {
         match self {
             Self::F32 => PJRT_Buffer_Type::PJRT_Buffer_Type_F32,
+            Self::F16 => PJRT_Buffer_Type::PJRT_Buffer_Type_F16,
+            Self::Bf16 => PJRT_Buffer_Type::PJRT_Buffer_Type_BF16,
             Self::I32 => PJRT_Buffer_Type::PJRT_Buffer_Type_S32,
         }
     }
 
     pub fn size(self) -> usize {
-        4
+        match self {
+            Self::F32 | Self::I32 => 4,
+            Self::F16 | Self::Bf16 => 2,
+        }
     }
 }
 
@@ -177,6 +186,14 @@ pub trait Element: Copy + Default + Send + Sync + 'static {
 
 impl Element for f32 {
     const TYPE: ElementType = ElementType::F32;
+}
+
+impl Element for f16 {
+    const TYPE: ElementType = ElementType::F16;
+}
+
+impl Element for bf16 {
+    const TYPE: ElementType = ElementType::Bf16;
 }
 
 impl Element for i32 {
@@ -598,6 +615,10 @@ impl Client {
             ElementType::I32
         } else if tag == PJRT_Buffer_Type::PJRT_Buffer_Type_F32 as u32 {
             ElementType::F32
+        } else if tag == PJRT_Buffer_Type::PJRT_Buffer_Type_F16 as u32 {
+            ElementType::F16
+        } else if tag == PJRT_Buffer_Type::PJRT_Buffer_Type_BF16 as u32 {
+            ElementType::Bf16
         } else {
             panic!("Unsupported output element type {tag}")
         };

@@ -24,6 +24,8 @@ pub type Result<T> = std::result::Result<T, String>;
 pub fn elem(dtype: DType) -> ElemTy {
     match dtype {
         DType::F32 => ElemTy::F32,
+        DType::F16 => ElemTy::F16,
+        DType::Bf16 => ElemTy::BF16,
         DType::I32 => ElemTy::I32,
     }
 }
@@ -133,15 +135,20 @@ fn lower_op_planned(
     } else if data.downcast::<Power>().is_some() {
         b.pow(&args[0], &args[1])
     } else if let Some(op) = data.downcast::<ScalarConstant>() {
-        let n = op.1.get();
-        match op.0 {
-            DValue::F32(x) => b.splat_f32(x, &[n]),
-            DValue::I32(x) => b.splat_i32(x, &[n]),
-        }
+        splat(b, op.0, &[op.1.get()])
     } else if let Some(op) = data.downcast::<Constant>() {
         match &op.0 {
             TValue::F32(xs) => b.const_f32(xs),
             TValue::I32(xs) => b.const_i32(xs),
+            // half precision values are exact in f32
+            TValue::F16(xs) => {
+                let v = b.const_f32(&xs.iter().map(|x| x.to_f32()).collect::<Vec<_>>());
+                b.convert(&v, ElemTy::F16)
+            }
+            TValue::Bf16(xs) => {
+                let v = b.const_f32(&xs.iter().map(|x| x.to_f32()).collect::<Vec<_>>());
+                b.convert(&v, ElemTy::BF16)
+            }
         }
     } else if data.downcast::<CopyOp>().is_some() {
         args[0].clone()
@@ -158,10 +165,7 @@ fn lower_op_planned(
     } else if let Some(op) = data.downcast::<PadAcrossDimension>() {
         let (o, d, i) = (sz(op.outer()), sz(op.dimen()), sz(op.inner()));
         let x = b.reshape(&args[0], &[o, d, i]);
-        let v = match op.value() {
-            DValue::F32(v) => b.splat_f32(v, &[]),
-            DValue::I32(v) => b.splat_i32(v, &[]),
-        };
+        let v = splat(b, op.value(), &[]);
         let y = b.pad(&x, &v, &[0, op.before(), 0], &[0, op.after(), 0]);
         b.reshape(&y, &[o * (op.before() + d + op.after()) * i])
     } else if let Some(op) = data.downcast::<ReduceAcrossDimension>() {
@@ -195,6 +199,23 @@ fn lower_op_planned(
     };
 
     Ok(vec![out])
+}
+
+/// Constant of the given shape with every element equal to `value`.
+fn splat(b: &mut FnBuilder, value: DValue, dims: &[usize]) -> Val {
+    match value {
+        DValue::F32(x) => b.splat_f32(x, dims),
+        DValue::I32(x) => b.splat_i32(x, dims),
+        // half precision values are exact in f32
+        DValue::F16(x) => {
+            let v = b.splat_f32(x.to_f32(), dims);
+            b.convert(&v, ElemTy::F16)
+        }
+        DValue::Bf16(x) => {
+            let v = b.splat_f32(x.to_f32(), dims);
+            b.convert(&v, ElemTy::BF16)
+        }
+    }
 }
 
 fn unary(b: &mut FnBuilder, op: Unary, x: &Val) -> Val {

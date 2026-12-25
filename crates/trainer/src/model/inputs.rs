@@ -13,6 +13,7 @@ fn split_input<G: Gpu>(buf: &mut PinnedBuffer<G>, chunk: usize) -> Vec<InputSlic
     match buf.dtype() {
         DType::F32 => buf.as_mut_slice::<f32>().unwrap().chunks_mut(chunk).map(InputSlice::F32).collect(),
         DType::I32 => buf.as_mut_slice::<i32>().unwrap().chunks_mut(chunk).map(InputSlice::I32).collect(),
+        DType::F16 | DType::Bf16 => unimplemented!(),
     }
 }
 

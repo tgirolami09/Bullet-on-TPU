@@ -57,7 +57,7 @@ fn run_with(planned: bool, blocks: bool) {
     let Some(client) = client() else { return };
     let batch = 32;
     let defn = common::prune_definition();
-    let (func, gmap) = defn.lower_backward(&Default::default(), batch).unwrap();
+    let (func, gmap, _) = defn.lower_backward(&Default::default(), batch, false, false).unwrap();
     let ir = func.ir();
 
     // name the leaves so realistic data can be generated for each of them
@@ -100,6 +100,7 @@ fn run_with(planned: bool, blocks: bool) {
             }
             (DType::F32, "targets") => TValue::F32((0..n).map(|_| 0.5 + rng.f32(0.5)).collect()),
             (DType::F32, _) => TValue::F32((0..n).map(|_| rng.f32(0.05)).collect()),
+            (dtype, _) => panic!("Unexpected {dtype:?} input"),
         };
         inputs.insert(id, value);
     }

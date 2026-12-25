@@ -198,7 +198,7 @@ impl Optimiser {
     ///
     /// These are the inputs only consumed by sparse matmuls.
     pub fn plannable_inputs(&self) -> Result<BTreeMap<String, (usize, usize)>> {
-        let (func, _) = self.definition.lower_backward(&Default::default(), 1).map_err(err)?;
+        let (func, ..) = self.definition.lower_backward(&Default::default(), 1, false, false).map_err(err)?;
         let ir = func.ir();
         let mut names = BTreeMap::new();
         for (mid, name) in self.definition.ir().inputs() {
@@ -396,7 +396,7 @@ impl TrainStep {
         let local_batch = batch_size / replicas;
 
         let defn = &opt.definition;
-        let (func, gmap) = defn.lower_backward(&Default::default(), local_batch).map_err(err)?;
+        let (func, gmap, _) = defn.lower_backward(&Default::default(), local_batch, false, false).map_err(err)?;
         let ir = func.ir();
         let map = func.map();
 

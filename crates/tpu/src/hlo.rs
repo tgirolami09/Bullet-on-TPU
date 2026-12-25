@@ -8,6 +8,7 @@ use std::fmt::{self, Write};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElemTy {
     F32,
+    F16,
     BF16,
     I32,
     Pred,
@@ -17,6 +18,7 @@ impl fmt::Display for ElemTy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::F32 => "f32",
+            Self::F16 => "f16",
             Self::BF16 => "bf16",
             Self::I32 => "i32",
             Self::Pred => "i1",
@@ -319,7 +321,11 @@ impl FnBuilder {
         match like.elem() {
             ElemTy::F32 => self.splat_f32(x as f32, like.dims()),
             ElemTy::I32 => self.splat_i32(x as i32, like.dims()),
-            ElemTy::Pred | ElemTy::BF16 => panic!("splat_like on {}", like.elem()),
+            ElemTy::F16 | ElemTy::BF16 => {
+                let v = self.splat_f32(x as f32, like.dims());
+                self.convert(&v, like.elem())
+            }
+            ElemTy::Pred => panic!("splat_like on {}", like.elem()),
         }
     }
 
@@ -390,7 +396,7 @@ impl FnBuilder {
             Cmp::Ge => "GE",
         };
         let ct = match a.elem() {
-            ElemTy::F32 => "FLOAT",
+            ElemTy::F32 | ElemTy::F16 | ElemTy::BF16 => "FLOAT",
             _ => "SIGNED",
         };
         let attrs = format!(
@@ -493,7 +499,11 @@ impl FnBuilder {
             (ReduceKind::Max, ElemTy::I32) => self.splat_i32(i32::MIN, &[]),
             (ReduceKind::Min, ElemTy::F32) => self.splat_f32(f32::INFINITY, &[]),
             (ReduceKind::Min, ElemTy::I32) => self.splat_i32(i32::MAX, &[]),
-            (_, ElemTy::Pred | ElemTy::BF16) => panic!("Unsupported reduction type {elem}"),
+            (_, ElemTy::F16 | ElemTy::BF16) => {
+                let v = self.scalar_init(kind, ElemTy::F32);
+                self.convert(&v, elem)
+            }
+            (_, ElemTy::Pred) => panic!("Unsupported reduction type {elem}"),
         }
     }
 

@@ -25,6 +25,9 @@ use bullet_trainer::{
     run::{DefaultDevice, HostPool, TrainingSchedule, TrainingSteps, train},
 };
 
+// whether to validate the graph after every edit during compilation, can be slow
+const DEBUG: bool = false;
+
 const NET_NAME: &str = "pawnocchio_new_relabeller";
 const READ_BUF_MB: usize = 8192;
 const READ_THREADS: usize = 8;
@@ -75,7 +78,7 @@ fn main() {
         .add_sparse("buckets", (OUTPUT_BUCKETS, 1), 1)
         .add_dense("targets", (1, 1));
 
-    let defn = ModelDefinition::build(
+    let mut defn = ModelDefinition::build(
         &inputs,
         |builder, (((((stm_pp, ntm_pp), stm_psqt), ntm_psqt), output_buckets), target)| {
             let l0_pp = builder.new_affine("l0/pp/", pp.num_inputs(), L1);
@@ -113,6 +116,8 @@ fn main() {
             (Some(loss.reduce_sum_batch()), vec![("output".to_string(), l3_out)])
         },
     );
+
+    defn.debug = DEBUG;
 
     let weights = ModelWeights::new(&defn, 12412421);
     let device = DefaultDevice::new(0).unwrap();
@@ -169,9 +174,10 @@ fn main() {
                 },
                 lr_schedule,
                 log_rate: 128,
+                track_grad_norms: false,
             },
             ReadMapLoader::new(reader.clone(), mapper, MAP_THREADS),
-            |_, _, _| {},
+            |_, _| {},
             |optimiser, step| {
                 let superbatch = step.superbatch();
                 if superbatch.is_multiple_of(SAVE_RATE) || superbatch == step.final_superbatch() {
