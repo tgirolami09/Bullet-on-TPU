@@ -1,4 +1,4 @@
-//! Crate for compiling and executing tensor DAGs from `bullet-compiler` on CUDA/ROCm devices.
+//! Crate for compiling and executing tensor DAGs from `bullet-compiler` on GPUs and TPUs.
 
 pub mod buffer;
 pub mod function;
@@ -7,8 +7,9 @@ pub mod kernel;
 pub mod pointwise;
 mod rewrites;
 pub mod runtime;
+mod stablehlo;
 
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "tpu"))]
 #[cfg(test)]
 mod tests {
     use bullet_compiler::{
@@ -22,7 +23,7 @@ mod tests {
     use crate::{
         buffer::Buffer,
         function::Function,
-        runtime::{Device, Gpu},
+        runtime::{Device, Dialect, Gpu},
     };
 
     fn make_axby(size: usize) -> Result<(TensorIR, [NodeId; 6]), IRTrace> {
@@ -181,6 +182,8 @@ mod tests {
         ir.optimise().unwrap();
 
         let device = Device::<G>::new(0)?;
+        // TPUs replace f32 and bf16 subnormals (below 1.2e-38) with zero
+        let flushes = device.dialect() == Dialect::StableHlo;
         let stream = device.new_stream()?;
 
         let mut func = Function::new(device.clone(), ir).unwrap();
@@ -226,7 +229,10 @@ mod tests {
                 assert!(to_f16[i].is_nan() && to_bf16[i].is_nan());
             } else {
                 assert_eq!(to_f16[i].to_bits(), f16::from_f32(x).to_bits(), "{x:e}");
-                assert_eq!(to_bf16[i].to_bits(), bf16::from_f32(x).to_bits(), "{x:e}");
+                let zero = bf16::from_f32(0f32.copysign(x)).to_bits();
+                if !(flushes && x.is_subnormal() && to_bf16[i].to_bits() == zero) {
+                    assert_eq!(to_bf16[i].to_bits(), bf16::from_f32(x).to_bits(), "{x:e}");
+                }
             }
 
             if h.is_nan() {
@@ -238,7 +244,10 @@ mod tests {
             if b.is_nan() {
                 assert!(from_bf16[i].is_nan());
             } else {
-                assert_eq!(from_bf16[i].to_bits(), b.to_f32().to_bits(), "{b}");
+                let zero = 0f32.copysign(b.to_f32()).to_bits();
+                if !(flushes && b.to_f32().is_subnormal() && from_bf16[i].to_bits() == zero) {
+                    assert_eq!(from_bf16[i].to_bits(), b.to_f32().to_bits(), "{b}");
+                }
             }
         }
 
@@ -396,6 +405,37 @@ mod tests {
         fn half_index_ops() -> Result<(), MetalError> {
             super::half_index_ops::<Metal>(super::DType::F16)?;
             super::half_index_ops::<Metal>(super::DType::Bf16)
+        }
+    }
+
+    #[cfg(feature = "tpu")]
+    mod tpu {
+        use crate::runtime::tpu::Tpu;
+
+        #[test]
+        fn axby() -> Result<(), String> {
+            super::axby::<Tpu>()
+        }
+
+        #[test]
+        fn reduce_max_min_i32() -> Result<(), String> {
+            super::reduce_max_min_i32::<Tpu>()
+        }
+
+        #[test]
+        fn pad_non_finite() -> Result<(), String> {
+            super::pad_non_finite::<Tpu>()
+        }
+
+        #[test]
+        fn half_conversions() -> Result<(), String> {
+            super::half_conversions::<Tpu>()
+        }
+
+        #[test]
+        fn half_index_ops() -> Result<(), String> {
+            super::half_index_ops::<Tpu>(super::DType::F16)?;
+            super::half_index_ops::<Tpu>(super::DType::Bf16)
         }
     }
 }

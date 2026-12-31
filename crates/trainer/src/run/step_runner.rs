@@ -78,6 +78,8 @@ impl<G: Gpu> StepSync<'_, G> {
 impl<G: Gpu> StepRunner<G> {
     /// Compile the gradient calculation of the optimiser's model for the given batch size.
     ///
+    /// Batches are split evenly between the [replicas](bullet_gpu::runtime::Device::replicas) of the device.
+    ///
     /// CUDA graphs are used if the device supports them, unless `BULLET_CUDA_GRAPH=0`.
     pub fn new<O: OptimiserState<G>>(
         optimiser: &Optimiser<G, O>,
@@ -88,11 +90,12 @@ impl<G: Gpu> StepRunner<G> {
         let defn = optimiser.definition();
 
         let (func, gmap, norms) = defn
-            .lower_backward(&Default::default(), batch_size, track_grad_norms, false)
+            .lower_backward(&Default::default(), batch_size / device.replicas(), track_grad_norms, false)
             .map_err(TrainingError::CompilingBackwards)?;
         let map = func.map();
-        let mut backwards =
-            Function::new(device.clone(), func.ir().clone()).map_err(TrainingError::CompilingBackwards)?;
+        let batch_inputs = defn.ir().inputs().keys().map(|mid| *map.get(mid).unwrap()).collect::<Vec<_>>();
+        let mut backwards = Function::new_data_parallel(device.clone(), func.ir().clone(), &batch_inputs)
+            .map_err(TrainingError::CompilingBackwards)?;
         backwards.prealloc().map_err(TrainingError::Unexpected)?;
 
         let mut tensors = BTreeMap::new();

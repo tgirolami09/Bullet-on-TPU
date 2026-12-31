@@ -24,6 +24,7 @@ fn literal(value: DValue, dialect: Dialect) -> String {
         DValue::F32(x) => match dialect {
             Dialect::CudaHip => format!("__int_as_float({:#x})", x.to_bits()),
             Dialect::Msl => format!("as_type<float>({:#x}u)", x.to_bits()),
+            Dialect::StableHlo => unreachable!(),
         },
         DValue::I32(x) => x.to_string(),
         DValue::F16(x) => format!("short({:#x})", x.to_bits()),
@@ -90,6 +91,7 @@ pub fn half_conversions(props: &DeviceProps) -> String {
         Dialect::CudaHip if props.is_rocm() => format!("{F16_CONVERSIONS_HIP}{BF16_CONVERSIONS}"),
         Dialect::CudaHip => format!("{F16_CONVERSIONS}{BF16_CONVERSIONS}"),
         Dialect::Msl => HALF_CONVERSIONS_MSL.to_string(),
+        Dialect::StableHlo => unreachable!(),
     }
 }
 
@@ -214,6 +216,7 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
                     if (OUT1 >= ({size_val})) return;\
                 "
                 )),
+                Dialect::StableHlo => None,
             }
         }
         PointwiseOp::Broadcast(ty, p2size) => {

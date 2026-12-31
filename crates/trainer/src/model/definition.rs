@@ -132,7 +132,7 @@ impl ModelDefinition {
         let mut gmap = BTreeMap::default();
         let mut sqnorms = Vec::new();
 
-        for (&id, (name, _)) in self.ir.weights() {
+        for &id in self.ir.weights().keys() {
             if !frozen.contains(&id) {
                 let wid = *map.get(&id).unwrap();
                 let ty = self.ir.node(id).ty();
@@ -143,14 +143,30 @@ impl ModelDefinition {
                 let gid =
                     grads.borrow().get(&wid).copied().unwrap_or_else(|| bwd.add_scalar(DValue::zero(dtype), size));
 
-                if track_grad_norms {
-                    let lhs = MatrixLayout { rows: 1.into(), cols: size.into(), col_mjr: true };
-                    let rhs = MatrixLayout { rows: size.into(), cols: 1.into(), col_mjr: true };
-                    sqnorms.push((name.clone(), bwd.add_op([gid, gid], Matmul::new(dtype, 1, lhs, rhs))?[0]));
-                }
-
                 bwd.register_output(gid);
                 gmap.insert(id, gid);
+            }
+        }
+
+        bwd.transform(LowerForward)?;
+        bwd.transform(InlineSubgraphs)?;
+
+        if record_optimisations {
+            bwd.start_recording("Take gradient");
+        }
+
+        bwd.optimise()?;
+        bwd.stop_recording();
+
+        // norms are of the gradients as output, which on devices that split batches are
+        // sums over all parts, so don't let these be optimised together with the above
+        if track_grad_norms {
+            for (id, &gid) in &gmap {
+                let (name, _) = &self.ir.weights()[id];
+                let ty = bwd.get_node(gid)?.ty();
+                let lhs = MatrixLayout { rows: 1.into(), cols: ty.size(), col_mjr: true };
+                let rhs = MatrixLayout { rows: ty.size(), cols: 1.into(), col_mjr: true };
+                sqnorms.push((name.clone(), bwd.add_op([gid, gid], Matmul::new(ty.dtype(), 1, lhs, rhs))?[0]));
             }
         }
 
@@ -175,16 +191,6 @@ impl ModelDefinition {
 
             Some(GradNorms { acc: cat, names })
         };
-
-        bwd.transform(LowerForward)?;
-        bwd.transform(InlineSubgraphs)?;
-
-        if record_optimisations {
-            bwd.start_recording("Take gradient");
-        }
-
-        bwd.optimise()?;
-        bwd.stop_recording();
 
         Ok((ModelFunctionDefinition { ir: bwd, map }, gmap, norms))
     }

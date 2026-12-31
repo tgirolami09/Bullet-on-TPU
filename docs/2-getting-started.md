@@ -56,3 +56,11 @@ For users with AMD GPUs.
 For users on macOS.
 
 - Enable the `metal` feature
+
+#### TPU
+
+For users with Google TPUs, on Linux.
+
+- Enable the `tpu` feature
+- Install the `libtpu` Python package, or set the `TPU_LIBRARY_PATH` environment variable to the path of `libtpu.so`
+- All TPU chips of the machine are used, so `batch_size` must be a multiple of their number. Set the `BULLET_TPU_CHIPS` environment variable to use fewer

@@ -1,4 +1,4 @@
-//! Minimal runtime around CUDA/ROCm devices
+//! Minimal runtime around GPU/TPU devices
 
 mod bindings;
 #[cfg(feature = "cuda")]
@@ -11,6 +11,8 @@ mod dialect;
 pub mod mock;
 #[cfg(feature = "rocm")]
 pub mod rocm;
+#[cfg(feature = "tpu")]
+pub mod tpu;
 
 use std::{
     ffi::{CString, c_void},
@@ -81,6 +83,12 @@ impl<G: Gpu> Device<G> {
 
     pub fn props(&self) -> &DeviceProps {
         &self.props
+    }
+
+    /// Number of parts that batches are split into, see
+    /// [`Function::new_data_parallel`](crate::function::Function::new_data_parallel)
+    pub fn replicas(&self) -> usize {
+        unsafe { G::device_replicas(self.device) }
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -698,7 +706,7 @@ impl<G: Gpu> Blas<G> {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "tpu"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +770,13 @@ mod tests {
                 ) {
                     dst[tid] = src[tid] + 1.0;
                 }"
+            }
+            Dialect::StableHlo => {
+                r#"arg tensor<4xf32> read
+arg tensor<4xf32> written
+    %v1 = "stablehlo.constant"() {value = dense<1.0> : tensor<4xf32>} : () -> tensor<4xf32>
+    %v2 = "stablehlo.add"(%arg0, %v1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+return %v2"#
             }
         };
 
@@ -851,6 +866,26 @@ mod tests {
         #[test]
         fn compile_load_execute_kernel() -> Result<(), MetalError> {
             super::compile_load_execute_kernel::<Metal>()
+        }
+    }
+
+    #[cfg(feature = "tpu")]
+    mod tpu {
+        use crate::runtime::tpu::Tpu;
+
+        #[test]
+        fn create_malloc_copy_sync_drop() -> Result<(), String> {
+            super::create_malloc_copy_sync_drop::<Tpu>()
+        }
+
+        #[test]
+        fn multiple_device_instances() -> Result<(), String> {
+            super::multiple_device_instances::<Tpu>()
+        }
+
+        #[test]
+        fn compile_load_execute_kernel() -> Result<(), String> {
+            super::compile_load_execute_kernel::<Tpu>()
         }
     }
 }

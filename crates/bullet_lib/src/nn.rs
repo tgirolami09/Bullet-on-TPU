@@ -3,6 +3,9 @@ pub use bullet_compiler::model::{Affine, InitSettings, ModelBuilder, ModelNode, 
 #[cfg(all(feature = "metal", any(feature = "cuda", feature = "rocm")))]
 compile_error!("The 'metal' feature cannot be enabled at the same time as 'cuda' or 'rocm'. Choose one GPU backend.");
 
+#[cfg(all(feature = "tpu", any(feature = "cuda", feature = "rocm", feature = "metal")))]
+compile_error!("The 'tpu' feature cannot be enabled at the same time as a GPU backend.");
+
 #[cfg(feature = "cuda")]
 pub type ExecutionContext = bullet_gpu::runtime::cuda::Cuda;
 
@@ -12,7 +15,10 @@ pub type ExecutionContext = bullet_gpu::runtime::rocm::ROCm;
 #[cfg(all(feature = "metal", not(any(feature = "cuda", feature = "rocm"))))]
 pub type ExecutionContext = bullet_gpu::runtime::metal::Metal;
 
-#[cfg(not(any(feature = "cuda", feature = "rocm", feature = "metal")))]
+#[cfg(feature = "tpu")]
+pub type ExecutionContext = bullet_gpu::runtime::tpu::Tpu;
+
+#[cfg(not(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "tpu")))]
 pub type ExecutionContext = bullet_gpu::runtime::mock::MockGpu;
 
 pub mod optimiser {

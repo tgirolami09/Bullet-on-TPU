@@ -5,7 +5,7 @@
 </div>
 
 A domain-specific ML library, generally used for training NNUE-style networks for many of the strongest chess engines in the world
-due to its best-in-class performance, chess-specific tooling and ease of use. Training is supported on NVIDIA (`cuda`), AMD (`rocm`) and Apple Silicon (`metal`) GPUs.
+due to its best-in-class performance, chess-specific tooling and ease of use. Training is supported on NVIDIA (`cuda`), AMD (`rocm`) and Apple Silicon (`metal`) GPUs, and on Google TPUs (`tpu`).
 
 ### Usage for NNUE/Value Network Training
 

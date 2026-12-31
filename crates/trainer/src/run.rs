@@ -23,7 +23,7 @@ use bullet_gpu::{
 
 use crate::optimiser::{Optimiser, OptimiserState};
 
-#[cfg(not(any(feature = "cuda", feature = "rocm", feature = "metal")))]
+#[cfg(not(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "tpu")))]
 pub type DefaultDevice = Device<runtime::mock::MockGpu>;
 
 #[cfg(feature = "cuda")]
@@ -34,6 +34,9 @@ pub type DefaultDevice = Device<runtime::rocm::ROCm>;
 
 #[cfg(feature = "metal")]
 pub type DefaultDevice = Device<runtime::metal::Metal>;
+
+#[cfg(feature = "tpu")]
+pub type DefaultDevice = Device<runtime::tpu::Tpu>;
 
 #[derive(Debug)]
 pub enum TrainingError<G: Gpu> {
@@ -168,6 +171,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
             .checked_mul(steps.batches_per_superbatch)
             .and_then(|batches| batches.checked_mul(steps.batch_size))
             .is_none()
+        || !steps.batch_size.is_multiple_of(device.replicas())
     {
         return Err(TrainingError::InvalidSchedule);
     }

@@ -118,6 +118,11 @@ pub trait GpuBindings: 'static {
 
     unsafe fn device_props(device: Self::Dev) -> Result<DeviceProps, Self::Err>;
 
+    /// Number of chips that make up the device, which split the work of data parallel functions
+    unsafe fn device_replicas(_device: Self::Dev) -> usize {
+        1
+    }
+
     unsafe fn device_can_access_peer(device: Self::Dev, peer: Self::Dev) -> Result<bool, Self::Err>;
 
     unsafe fn context_create(device: Self::Dev) -> Result<Self::Ctx, Self::Err>;

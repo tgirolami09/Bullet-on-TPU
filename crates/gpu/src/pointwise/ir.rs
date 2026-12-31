@@ -30,12 +30,12 @@ impl TypeSystem for Pointwise {
 
 #[derive(Clone, Debug)]
 pub struct PointwiseIR {
-    ir: IR<Pointwise>,
-    size: Size,
-    tid: NodeId,
-    bufs: Vec<NodeId>,
-    read_from: BTreeSet<NodeId>,
-    written_to: BTreeSet<NodeId>,
+    pub(super) ir: IR<Pointwise>,
+    pub(super) size: Size,
+    pub(super) tid: NodeId,
+    pub(super) bufs: Vec<NodeId>,
+    pub(super) read_from: BTreeSet<NodeId>,
+    pub(super) written_to: BTreeSet<NodeId>,
     needs_zero: BTreeSet<NodeId>,
     /// The kernel is laid out around this if present, alongside its `[weights, pairs, counts]`
     sorted_bwd: Option<(SparseMatmulBwdSorted, [NodeId; 3])>,
@@ -519,6 +519,7 @@ impl PointwiseIR {
                 let comma = if !self.bufs.is_empty() { ", " } else { "" };
                 write!(&mut src, "{comma}uint metal_tid [[thread_position_in_grid]]")?;
             }
+            Dialect::StableHlo => return Err(fmt::Error),
         }
 
         writeln!(&mut src, ") {{")?;
@@ -609,7 +610,10 @@ impl PointwiseIR {
             }
         }
 
-        let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
+        let source = match props.dialect() {
+            Dialect::StableHlo => self.stablehlo()?.to_string(),
+            _ => self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?,
+        };
         let (gdim, bdim) = match &self.sorted_bwd {
             Some((bwd, _)) => bwd.dims(),
             None => {

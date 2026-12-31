@@ -770,7 +770,7 @@ mod mock_tests {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "tpu"))]
 #[cfg(test)]
 mod tests {
     use crate::runtime::Device;
@@ -857,6 +857,21 @@ mod tests {
         #[test]
         fn pinned_to_device_async() -> Result<(), MetalError> {
             super::pinned_to_device_async::<Metal>()
+        }
+    }
+
+    #[cfg(feature = "tpu")]
+    mod tpu {
+        use crate::runtime::tpu::Tpu;
+
+        #[test]
+        fn from_to_host() -> Result<(), String> {
+            super::from_to_host::<Tpu>()
+        }
+
+        #[test]
+        fn pinned_to_device_async() -> Result<(), String> {
+            super::pinned_to_device_async::<Tpu>()
         }
     }
 }

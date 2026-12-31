@@ -5,6 +5,9 @@ pub enum Dialect {
     CudaHip,
     /// Metal Shading Language (used by Apple Silicon)
     Msl,
+    /// StableHLO (compiled by XLA, for TPUs). This works on whole tensors rather than having code
+    /// for each thread, so is not written by the functions below, see [`crate::stablehlo`].
+    StableHlo,
 }
 
 impl Dialect {
@@ -12,6 +15,7 @@ impl Dialect {
         match self {
             Dialect::CudaHip => format!("reinterpret_cast<{ty}*>"),
             Dialect::Msl => format!("reinterpret_cast<device {ty}*>"),
+            Dialect::StableHlo => unreachable!(),
         }
     }
 
@@ -19,6 +23,7 @@ impl Dialect {
         match self {
             Dialect::CudaHip => format!("make_{ty}{count}({vals})"),
             Dialect::Msl => format!("{ty}{count}({vals})"),
+            Dialect::StableHlo => unreachable!(),
         }
     }
 
@@ -28,6 +33,7 @@ impl Dialect {
             Dialect::Msl => format!(
                 "atomic_fetch_add_explicit((volatile device atomic_float*)({ptr_expr}), {val_expr}, memory_order_relaxed);"
             ),
+            Dialect::StableHlo => unreachable!(),
         }
     }
 
@@ -35,6 +41,7 @@ impl Dialect {
         match self {
             Dialect::CudaHip => "powf",
             Dialect::Msl => "pow",
+            Dialect::StableHlo => unreachable!(),
         }
     }
 }

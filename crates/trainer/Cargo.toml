@@ -18,6 +18,7 @@ rand_distr = "=0.6.0"
 cuda = ["bullet-gpu/cuda"]
 rocm = ["bullet-gpu/rocm"]
 metal = ["bullet-gpu/metal"]
+tpu = ["bullet-gpu/tpu"]
 
 [[example]]
 name = "ataxx"

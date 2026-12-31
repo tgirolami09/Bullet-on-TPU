@@ -32,6 +32,7 @@ use crate::{
     },
     rewrites::MatmulToFusable,
     runtime::{Blas, Device, DeviceProps, Dialect, Dim3, GemmConfig, Gpu, Kernel, Module, Stream},
+    stablehlo,
 };
 
 enum Inst<G: Gpu> {
@@ -75,7 +76,22 @@ impl<G: Gpu> Function<G> {
         Ok(())
     }
 
-    pub fn new(device: Arc<Device<G>>, mut ir: TensorIR) -> Result<Self, IRTrace> {
+    pub fn new(device: Arc<Device<G>>, ir: TensorIR) -> Result<Self, IRTrace> {
+        Self::new_data_parallel(device, ir, &[])
+    }
+
+    /// Here `ir` is the work that each of the device's [replicas](Device::replicas) does, on its
+    /// own part of `batch_inputs`, with outputs being summed over all of them. The buffers for
+    /// `batch_inputs` hold the parts of all replicas, one after another.
+    pub fn new_data_parallel(
+        device: Arc<Device<G>>,
+        mut ir: TensorIR,
+        batch_inputs: &[NodeId],
+    ) -> Result<Self, IRTrace> {
+        if device.dialect() == Dialect::StableHlo {
+            return Self::new_whole_program(device, &ir, batch_inputs);
+        }
+
         lower(&mut ir, device.props())?;
 
         let mut maps = BTreeMap::new();
@@ -171,6 +187,31 @@ impl<G: Gpu> Function<G> {
             allocated: false,
             pointers: Mutex::new(vec![G::DevicePtr::default(); num_ptrs]),
         })
+    }
+
+    /// XLA is given everything at once, see [`stablehlo`]
+    fn new_whole_program(device: Arc<Device<G>>, ir: &TensorIR, batch_inputs: &[NodeId]) -> Result<Self, IRTrace> {
+        let replicas = device.replicas();
+        let source = stablehlo::lower_ir(ir, batch_inputs, replicas)?.to_string();
+        let func = Module::new(device.clone(), source).and_then(|m| m.get_kernel("main"));
+        let func = func.map_err(|e| IRTrace::from(format!("{e:?}")))?;
+
+        let ops = ir.ordered_operations()?;
+        let inputs = ops.iter().filter(|op| op.data().is_input()).map(|op| (op.outputs()[0], false));
+        let outputs = ops.iter().filter(|op| !op.data().is_input()).flat_map(|op| op.outputs());
+        let outputs = outputs.filter(|&&id| ir.is_output(id)).map(|&id| (id, true));
+
+        let mut maps = BTreeMap::new();
+        for (idx, (id, is_mut)) in inputs.chain(outputs).enumerate() {
+            let ty = ir.get_node(id)?.ty();
+            let parts = if batch_inputs.contains(&id) { replicas } else { 1 };
+            maps.insert(id, (idx, is_mut, TType::new(ty.size() * parts, ty.dtype())));
+        }
+
+        let args = (0..maps.len()).collect::<Vec<_>>();
+        let pointers = Mutex::new(vec![G::DevicePtr::default(); args.len()]);
+        let insts = Box::new([Inst::LaunchKernel { func, args, gdim: Dim3 { x: 1, y: 1, z: 1 }, bdim: 1, smem: 0 }]);
+        Ok(Self { device, maps, insts, blas: None, allocated: false, pointers })
     }
 
     pub fn prealloc(&mut self) -> Result<(), G::Error> {
@@ -491,6 +532,7 @@ impl IRTransform for CodegenReduction {
                 let src = (match self.0.dialect() {
                     Dialect::CudaHip => REDUCTION_SRC_CUDA,
                     Dialect::Msl => REDUCTION_SRC_MSL,
+                    Dialect::StableHlo => unreachable!(),
                 })
                 .replace(
                     "FUNC",
@@ -681,7 +723,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "tpu"))]
     fn run_device<G: crate::runtime::Gpu>(
         device: &Arc<crate::runtime::Device<G>>,
         stream: &Arc<crate::runtime::Stream<G>>,
@@ -713,7 +755,7 @@ mod tests {
     /// Exercise the full lowering pipeline. SplitK is only enabled on ROCm, so
     /// also apply it up front to run partial-product GEMMs and their reduction
     /// on every backend.
-    #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "tpu"))]
     fn compare_device<G: crate::runtime::Gpu>() -> Result<(), G::Error> {
         let device = crate::runtime::Device::<G>::new(0)?;
         let stream = device.new_stream()?;
@@ -772,6 +814,16 @@ mod tests {
         #[test]
         fn split_k_device() -> Result<(), MetalError> {
             super::compare_device::<Metal>()
+        }
+    }
+
+    #[cfg(feature = "tpu")]
+    mod tpu {
+        use crate::runtime::tpu::Tpu;
+
+        #[test]
+        fn split_k_device() -> Result<(), String> {
+            super::compare_device::<Tpu>()
         }
     }
 }
