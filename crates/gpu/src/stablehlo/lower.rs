@@ -37,16 +37,18 @@ pub fn flat_ty(ty: TType) -> Ty {
 }
 
 /// Lower `ir`, the work of one of `replicas` devices, to a program whose arguments are the inputs
-/// of `ir` followed by its outputs (each in the order of [`TensorIR::ordered_operations`]).
+/// of `ir` followed by its outputs (each in the order of [`TensorIR::ordered_operations`]). Also
+/// returns the node that each argument is for.
 ///
 /// Each device has its own part of the inputs in `batch_inputs`, and copies of all others. Values
 /// computed from the former are different on each device, and outputs are the sum of them. If
 /// further values are computed from outputs alone (e.g. the norms of gradients), then those need to
 /// use the sum. So we keep track of two versions of each value: `local`, and `global` for those
 /// that can be computed without anything that differs between devices.
-pub fn lower_ir(ir: &TensorIR, batch_inputs: &[NodeId], replicas: usize) -> Result<Program> {
+pub fn lower_ir(ir: &TensorIR, batch_inputs: &[NodeId], replicas: usize) -> Result<(Program, Vec<NodeId>)> {
     let mut b = FnBuilder::new();
     let mut args = Vec::new();
+    let mut ids = Vec::new();
     let mut local: BTreeMap<NodeId, Val> = BTreeMap::new();
     let mut global: BTreeMap<NodeId, Val> = BTreeMap::new();
 
@@ -57,6 +59,7 @@ pub fn lower_ir(ir: &TensorIR, batch_inputs: &[NodeId], replicas: usize) -> Resu
         let id = op.outputs()[0];
         let batch = batch_inputs.contains(&id);
         let val = arg(args.len(), node_ty(id)?);
+        ids.push(id);
         args.push(ProgramArg { ty: val.ty.clone(), read: true, written: false, batch });
 
         if !batch || replicas == 1 {
@@ -67,43 +70,49 @@ pub fn lower_ir(ir: &TensorIR, batch_inputs: &[NodeId], replicas: usize) -> Resu
 
     let mut results = Vec::new();
     for op in ops.iter().filter(|op| !op.data().is_input()) {
-        let mut lower = |vals: &BTreeMap<NodeId, Val>| -> Result<Option<Vec<Val>>> {
+        let mut lower = |vals: &BTreeMap<NodeId, Val>| -> Result<Option<Val>> {
             let Some(args) = op.inputs().iter().map(|i| vals.get(i).cloned()).collect::<Option<Vec<_>>>() else {
                 return Ok(None);
             };
 
-            lower_op(&mut b, op.data(), &args).map(|val| Some(vec![val]))
+            lower_op(&mut b, op.data(), &args).map(Some)
         };
 
-        let globals = lower(&global)?;
-        let same = globals.is_some() && op.inputs().iter().all(|i| local[i].name == global[i].name);
-        let locals = if same { globals.clone() } else { lower(&local)? }.unwrap();
+        let global_val = lower(&global)?;
+        let same = global_val.is_some() && op.inputs().iter().all(|i| local[i].name == global[i].name);
+        let val = if same { global_val.clone() } else { lower(&local)? }.unwrap();
 
-        for (i, &id) in op.outputs().iter().enumerate() {
-            let ty = node_ty(id)?;
-            if locals[i].ty != ty {
-                return Err(format!("{} produced {} but expected {ty}", op.data().opname(), locals[i].ty));
-            }
+        let id = op.outputs()[0];
+        let ty = node_ty(id)?;
+        if val.ty != ty {
+            return Err(format!("{} produced {} but expected {ty}", op.data().opname(), val.ty));
+        }
 
-            if let Some(globals) = &globals {
-                global.insert(id, globals[i].clone());
-            } else if ir.is_output(id) {
-                global.insert(id, b.all_reduce_sum(&locals[i], replicas));
-            }
-            local.insert(id, locals[i].clone());
+        if let Some(global_val) = global_val {
+            global.insert(id, global_val);
+        } else if ir.is_output(id) {
+            global.insert(id, b.all_reduce_sum(&val, replicas));
+        }
+        local.insert(id, val);
 
-            if ir.is_output(id) {
-                args.push(ProgramArg { ty, read: false, written: true, batch: false });
-                results.push(global[&id].name.clone());
-            }
+        if ir.is_output(id) {
+            ids.push(id);
+            args.push(ProgramArg { ty, read: false, written: true, batch: false });
+            results.push(global[&id].name.clone());
         }
     }
 
-    Ok(Program { args, body: b.finish(), results })
+    Ok((Program { args, body: b.finish(), results }, ids))
 }
 
 fn sz(x: impl Into<bullet_compiler::tensor::Size>) -> usize {
     x.into().get()
+}
+
+/// Half precision constants, the values of which are exact in f32
+fn half(b: &mut FnBuilder, values: Vec<f32>, elem: ElemTy) -> Val {
+    let v = b.const_f32(&values);
+    b.convert(&v, elem)
 }
 
 fn lower_op(b: &mut FnBuilder, data: &TensorOp, args: &[Val]) -> Result<Val> {
@@ -125,15 +134,8 @@ fn lower_op(b: &mut FnBuilder, data: &TensorOp, args: &[Val]) -> Result<Val> {
         match &op.0 {
             TValue::F32(xs) => b.const_f32(xs),
             TValue::I32(xs) => b.const_i32(xs),
-            // half precision values are exact in f32
-            TValue::F16(xs) => {
-                let v = b.const_f32(&xs.iter().map(|x| x.to_f32()).collect::<Vec<_>>());
-                b.convert(&v, ElemTy::F16)
-            }
-            TValue::Bf16(xs) => {
-                let v = b.const_f32(&xs.iter().map(|x| x.to_f32()).collect::<Vec<_>>());
-                b.convert(&v, ElemTy::BF16)
-            }
+            TValue::F16(xs) => half(b, xs.iter().map(|x| x.to_f32()).collect(), ElemTy::F16),
+            TValue::Bf16(xs) => half(b, xs.iter().map(|x| x.to_f32()).collect(), ElemTy::BF16),
         }
     } else if data.downcast::<CopyOp>().is_some() {
         args[0].clone()
@@ -261,18 +263,18 @@ pub(crate) fn unary(b: &mut FnBuilder, op: Unary, x: &Val) -> Val {
     }
 }
 
-/// One-hot predicate `[batch, divisor]` of `indices[batch] == column`.
-fn bucket_mask(b: &mut FnBuilder, batch: usize, divisor: usize, indices: &Val) -> Val {
+/// One-hot predicate `[batch, divisor, sub]` of `indices[batch]` over `divisor`.
+fn bucket_mask(b: &mut FnBuilder, batch: usize, divisor: usize, sub: usize, indices: &Val) -> Val {
     let iota = b.iota(&[batch, divisor], 1, ElemTy::I32);
     let idx = b.broadcast_in_dim(indices, &[batch, divisor], &[0]);
-    b.compare(&iota, &idx, Cmp::Eq)
+    let mask = b.compare(&iota, &idx, Cmp::Eq);
+    b.broadcast_in_dim(&mask, &[batch, divisor, sub], &[0, 1])
 }
 
 fn select(b: &mut FnBuilder, batch: usize, inner: usize, divisor: usize, x: &Val, indices: &Val) -> Val {
     let sub = inner / divisor;
     let x = b.reshape(x, &[batch, divisor, sub]);
-    let mask = bucket_mask(b, batch, divisor, indices);
-    let mask = b.broadcast_in_dim(&mask, &[batch, divisor, sub], &[0, 1]);
+    let mask = bucket_mask(b, batch, divisor, sub, indices);
     let zero = b.splat_like(0.0, &x);
     let masked = b.select(&mask, &x, &zero);
     let y = b.reduce(&masked, &[1], ReduceKind::Add);
@@ -283,8 +285,7 @@ fn select_pad(b: &mut FnBuilder, batch: usize, inner: usize, divisor: usize, x: 
     let sub = inner / divisor;
     let x = b.reshape(x, &[batch, sub]);
     let x = b.broadcast_in_dim(&x, &[batch, divisor, sub], &[0, 2]);
-    let mask = bucket_mask(b, batch, divisor, indices);
-    let mask = b.broadcast_in_dim(&mask, &[batch, divisor, sub], &[0, 1]);
+    let mask = bucket_mask(b, batch, divisor, sub, indices);
     let zero = b.splat_like(0.0, &x);
     let y = b.select(&mask, &x, &zero);
     b.reshape(&y, &[batch * inner])

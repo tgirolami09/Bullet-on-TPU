@@ -8,18 +8,16 @@ mod lower;
 pub mod plan;
 pub mod sparse;
 
-use std::{
-    collections::BTreeMap,
-    fmt::{self, Write},
-    str::FromStr,
-};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 pub use lower::lower_ir;
 pub(crate) use lower::{elem, splat, unary};
 
+use bullet_compiler::tensor::operation::SparseMatmul;
+
 use builder::{ElemTy, FnBuilder, Ty};
 use plan::SparsePlan;
-use sparse::{PlannedInput, SparseLine, SparseOp};
+use sparse::{PlannedInput, SparseLine};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -98,7 +96,7 @@ fn mentions(line: &str, name: &str) -> bool {
 
 impl Program {
     /// Arguments that are only used as the indices of sparse matmuls, and so can be encoded.
-    pub fn sparse_inputs(&self) -> Result<BTreeMap<usize, SparseOp>> {
+    pub fn sparse_inputs(&self) -> Result<BTreeMap<usize, SparseMatmul>> {
         let mut found = BTreeMap::new();
         let mut candidates = (0..self.args.len()).filter(|&i| self.args[i].batch).collect::<Vec<_>>();
 
@@ -163,16 +161,12 @@ impl Program {
         let types = self.args.iter().filter(|arg| arg.written).map(|arg| arg.ty.to_string());
         let types = types.collect::<Vec<_>>().join(", ");
 
-        let mut out = String::new();
-        let mut line = |line: &str| writeln!(out, "{line}").map_err(|e| e.to_string());
-        line(&format!(
-            "module @bullet attributes {{mhlo.num_replicas = {replicas} : i32, mhlo.num_partitions = 1 : i32}} {{"
-        ))?;
-        line(&format!("  func.func public @main({}) -> ({types}) {{", params.join(", ")))?;
-        line(b.finish().trim_end())?;
-        line(&format!("    \"func.return\"({}) : ({types}) -> ()", self.results.join(", ")))?;
-        line("  }\n}")?;
-        Ok(out)
+        let (body, results) = (b.finish(), self.results.join(", "));
+        Ok(format!(
+            "module @bullet attributes {{mhlo.num_replicas = {replicas} : i32, mhlo.num_partitions = 1 : i32}} {{\n  \
+             func.func public @main({}) -> ({types}) {{\n{body}    \"func.return\"({results}) : ({types}) -> ()\n  }}\n}}\n",
+            params.join(", ")
+        ))
     }
 
     pub fn num_outputs(&self) -> usize {

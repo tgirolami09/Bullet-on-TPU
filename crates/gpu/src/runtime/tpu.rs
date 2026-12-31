@@ -23,7 +23,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use bullet_compiler::tensor::DType;
+use bullet_compiler::tensor::{DType, operation::SparseMatmul};
 
 use crate::{
     runtime::{
@@ -35,7 +35,6 @@ use crate::{
         self,
         builder::ElemTy,
         plan::{Encoded, SparsePlan},
-        sparse::SparseOp,
     },
 };
 
@@ -122,10 +121,6 @@ enum WorkKind {
 }
 
 impl Work {
-    fn new(kind: WorkKind) -> Arc<Self> {
-        Arc::new(Self { kind, done: AtomicBool::new(false) })
-    }
-
     fn wait(&self) -> Result<()> {
         match &self.kind {
             WorkKind::Device(event) => event.wait()?,
@@ -149,7 +144,7 @@ pub struct Queue(Mutex<Vec<Arc<Work>>>);
 
 impl Queue {
     fn push(&self, kind: WorkKind) -> Arc<Work> {
-        let work = Work::new(kind);
+        let work = Arc::new(Work { kind, done: AtomicBool::new(false) });
         self.0.lock().unwrap().push(work.clone());
         work
     }
@@ -304,7 +299,7 @@ type CurrentPlan = Mutex<Option<Arc<SparsePlan>>>;
 pub struct Program {
     source: stablehlo::Program,
     /// Arguments that get encoded, with the most recent plan for doing so
-    sparse: BTreeMap<usize, (SparseOp, CurrentPlan)>,
+    sparse: BTreeMap<usize, (SparseMatmul, CurrentPlan)>,
     compiled: Mutex<Vec<Compiled>>,
     /// Encodings no longer in use, as allocating memory for new ones is slow
     spare: Mutex<Vec<Encoded>>,
@@ -331,7 +326,7 @@ impl Program {
     fn new(source: &str) -> Result<Self> {
         let source = source.parse::<stablehlo::Program>()?;
         let mut sparse = source.sparse_inputs()?;
-        sparse.retain(|_, op| op.cols >= Self::MIN_FEATURES && op.batch > 1);
+        sparse.retain(|_, op| op.cols().get() >= Self::MIN_FEATURES && op.batch().get() > 1);
         let sparse = sparse.into_iter().map(|(arg, op)| (arg, (op, Mutex::default()))).collect();
         Ok(Self { source, sparse, compiled: Mutex::default(), spare: Mutex::default() })
     }
@@ -360,7 +355,7 @@ impl Program {
         Ok(Arc::new(DeviceData { layout, dtype, buffers }))
     }
 
-    fn upload_encoded(&self, indices: &[i32], op: SparseOp, current_plan: &CurrentPlan) -> Result<Arc<DeviceData>> {
+    fn upload_encoded(&self, indices: &[i32], op: SparseMatmul, current_plan: &CurrentPlan) -> Result<Arc<DeviceData>> {
         let runtime = Runtime::get()?;
         let shards = indices.chunks_exact(indices.len() / runtime.replicas).collect::<Vec<_>>();
 
@@ -390,7 +385,7 @@ impl Program {
             let mut current_plan = current_plan.lock().unwrap();
             // some other batch may have already changed it
             if *current_plan == plan {
-                let plan = SparsePlan::for_batch(plan.as_deref(), &shards, op.cols, op.nnz);
+                let plan = SparsePlan::for_batch(plan.as_deref(), &shards, op.cols().get(), op.nnz().get());
                 *current_plan = Some(Arc::new(plan));
             }
         }
@@ -398,7 +393,9 @@ impl Program {
 
     /// Get an input on the device in the layout wanted for this argument
     fn input(self: &Arc<Self>, arg: usize, allocation: &Allocation) -> Result<Arc<DeviceData>> {
-        let ProgramArg { dtype, split, sparse } = self.arg(arg)?;
+        let source = &self.source.args[arg];
+        let (dtype, sparse) = (dtype_of(source.ty.elem)?, self.sparse.get(&arg).map(|x| x.0));
+        let split = source.batch && Runtime::get()?.replicas > 1;
         let contents = allocation.contents()?;
         allocation.state.lock().unwrap().user = Some((Arc::downgrade(self), arg));
 
@@ -406,7 +403,9 @@ impl Program {
             let usable = match &data.layout {
                 Layout::Copies => !split && sparse.is_none(),
                 Layout::Split => split && sparse.is_none(),
-                Layout::Encoded(plan) => sparse.is_some_and(|op| (plan.vocab, plan.nnz) == (op.cols, op.nnz)),
+                Layout::Encoded(plan) => {
+                    sparse.is_some_and(|op| (plan.vocab, plan.nnz) == (op.cols().get(), op.nnz().get()))
+                }
             };
 
             if usable && data.dtype == dtype {
@@ -429,15 +428,6 @@ impl Program {
 
         allocation.set(Contents::Device(data.clone()));
         Ok(data)
-    }
-
-    fn arg(&self, arg: usize) -> Result<ProgramArg> {
-        let source = &self.source.args[arg];
-        Ok(ProgramArg {
-            dtype: dtype_of(source.ty.elem)?,
-            split: source.batch && Runtime::get()?.replicas > 1,
-            sparse: self.sparse.get(&arg).map(|x| x.0),
-        })
     }
 
     fn executable(&self, plans: Vec<Arc<SparsePlan>>) -> Result<Arc<Executable>> {
@@ -521,13 +511,6 @@ impl Program {
 
         Ok(())
     }
-}
-
-/// What a kernel needs an argument to be
-struct ProgramArg {
-    dtype: DType,
-    split: bool,
-    sparse: Option<SparseOp>,
 }
 
 unsafe fn queue_of(stream: *const Queue) -> &'static Queue {

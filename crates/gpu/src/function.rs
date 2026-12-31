@@ -192,20 +192,15 @@ impl<G: Gpu> Function<G> {
     /// XLA is given everything at once, see [`stablehlo`]
     fn new_whole_program(device: Arc<Device<G>>, ir: &TensorIR, batch_inputs: &[NodeId]) -> Result<Self, IRTrace> {
         let replicas = device.replicas();
-        let source = stablehlo::lower_ir(ir, batch_inputs, replicas)?.to_string();
-        let func = Module::new(device.clone(), source).and_then(|m| m.get_kernel("main"));
+        let (program, ids) = stablehlo::lower_ir(ir, batch_inputs, replicas)?;
+        let func = Module::new(device.clone(), program.to_string()).and_then(|m| m.get_kernel("main"));
         let func = func.map_err(|e| IRTrace::from(format!("{e:?}")))?;
 
-        let ops = ir.ordered_operations()?;
-        let inputs = ops.iter().filter(|op| op.data().is_input()).map(|op| (op.outputs()[0], false));
-        let outputs = ops.iter().filter(|op| !op.data().is_input()).flat_map(|op| op.outputs());
-        let outputs = outputs.filter(|&&id| ir.is_output(id)).map(|&id| (id, true));
-
         let mut maps = BTreeMap::new();
-        for (idx, (id, is_mut)) in inputs.chain(outputs).enumerate() {
+        for (idx, (id, arg)) in ids.into_iter().zip(&program.args).enumerate() {
             let ty = ir.get_node(id)?.ty();
-            let parts = if batch_inputs.contains(&id) { replicas } else { 1 };
-            maps.insert(id, (idx, is_mut, TType::new(ty.size() * parts, ty.dtype())));
+            let parts = if arg.batch { replicas } else { 1 };
+            maps.insert(id, (idx, arg.written, TType::new(ty.size() * parts, ty.dtype())));
         }
 
         let args = (0..maps.len()).collect::<Vec<_>>();

@@ -132,7 +132,7 @@ impl ModelDefinition {
         let mut gmap = BTreeMap::default();
         let mut sqnorms = Vec::new();
 
-        for &id in self.ir.weights().keys() {
+        for (&id, (name, _)) in self.ir.weights() {
             if !frozen.contains(&id) {
                 let wid = *map.get(&id).unwrap();
                 let ty = self.ir.node(id).ty();
@@ -142,6 +142,10 @@ impl ModelDefinition {
                 // weights with no path to the loss have zero gradient
                 let gid =
                     grads.borrow().get(&wid).copied().unwrap_or_else(|| bwd.add_scalar(DValue::zero(dtype), size));
+
+                if track_grad_norms {
+                    sqnorms.push((name.clone(), gid));
+                }
 
                 bwd.register_output(gid);
                 gmap.insert(id, gid);
@@ -158,16 +162,12 @@ impl ModelDefinition {
         bwd.optimise()?;
         bwd.stop_recording();
 
-        // norms are of the gradients as output, which on devices that split batches are
-        // sums over all parts, so don't let these be optimised together with the above
-        if track_grad_norms {
-            for (id, &gid) in &gmap {
-                let (name, _) = &self.ir.weights()[id];
-                let ty = bwd.get_node(gid)?.ty();
-                let lhs = MatrixLayout { rows: 1.into(), cols: ty.size(), col_mjr: true };
-                let rhs = MatrixLayout { rows: ty.size(), cols: 1.into(), col_mjr: true };
-                sqnorms.push((name.clone(), bwd.add_op([gid, gid], Matmul::new(ty.dtype(), 1, lhs, rhs))?[0]));
-            }
+        // added after optimising, as norms need the gradients as output: sums over all parts of a batch
+        for (_, node) in &mut sqnorms {
+            let ty = bwd.get_node(*node)?.ty();
+            let lhs = MatrixLayout { rows: 1.into(), cols: ty.size(), col_mjr: true };
+            let rhs = MatrixLayout { rows: ty.size(), cols: 1.into(), col_mjr: true };
+            *node = bwd.add_op([*node, *node], Matmul::new(ty.dtype(), 1, lhs, rhs))?[0];
         }
 
         // cat squared norms into a single vector

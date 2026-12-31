@@ -136,17 +136,14 @@ impl SparsePlan {
         let n = n.min(vocab.next_multiple_of(128));
         let mut order = (0..vocab).collect::<Vec<_>>();
         order.sort_by_key(|&i| (std::cmp::Reverse(freq[i]), i));
+        let mut hot_ids = order.iter().take(n).map(|&f| f as i32).collect::<Vec<_>>();
         let mut rank = vec![-1; vocab];
-        let mut hot_ids = Vec::with_capacity(n);
-        for (r, &f) in order.iter().take(n).enumerate() {
-            rank[f] = r as i32;
-            hot_ids.push(f as i32);
+        for (r, &f) in hot_ids.iter().enumerate() {
+            rank[f as usize] = r as i32;
         }
         // pad the hot set if the vocabulary is smaller than n: padded ids are never referenced
         // by hot indices, any valid row id works
-        while hot_ids.len() < n {
-            hot_ids.push(0);
-        }
+        hot_ids.resize(n, 0);
         Self { vocab, nnz, hot_ids, rank, k_hot: 8, cold_cap: 1024, blocks: None }
     }
 
@@ -267,12 +264,11 @@ impl SparsePlan {
         let (size, nnz) = (blocks.size, self.nnz);
         let positions = raw.len() / nnz;
         let rows = blocks.caps.iter().sum::<usize>();
-        let mut next = Vec::with_capacity(blocks.caps.len());
-        let mut start = 0;
-        for &c in &blocks.caps {
-            next.push(start);
-            start += c;
-        }
+        let starts = blocks.caps.iter().scan(0, |end, &cap| {
+            *end += cap;
+            Some(*end - cap)
+        });
+        let mut next = starts.collect::<Vec<_>>();
         let ends = next.iter().zip(&blocks.caps).map(|(s, c)| s + c).collect::<Vec<_>>();
 
         reset(&mut out.hot, rows * nnz, size as i32);

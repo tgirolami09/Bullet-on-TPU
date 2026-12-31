@@ -11,9 +11,9 @@
 //! which is replaced with StableHLO by [`expand`], given a [`SparsePlan`] for how the indices are
 //! encoded. Without one all features are treated as in the dense case, for small inputs.
 
-use std::{collections::BTreeMap, fmt};
+use std::collections::BTreeMap;
 
-use bullet_compiler::tensor::operation::SparseMatmul;
+use bullet_compiler::tensor::{DType, operation::SparseMatmul};
 
 use super::{
     Result,
@@ -24,35 +24,10 @@ use super::{
 const MATMUL: &str = "bullet.sparse_matmul";
 const MATMUL_BWD: &str = "bullet.sparse_matmul_bwd";
 
-/// Dimensions of a [`SparseMatmul`]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SparseOp {
-    pub batch: usize,
-    pub nnz: usize,
-    pub cols: usize,
-    pub rows: usize,
-    pub stride: usize,
-    pub offset: usize,
-}
-
-impl From<&SparseMatmul> for SparseOp {
-    fn from(op: &SparseMatmul) -> Self {
-        Self {
-            batch: op.batch().get(),
-            nnz: op.nnz().get(),
-            cols: op.cols().get(),
-            rows: op.rows().get(),
-            stride: op.stride().get(),
-            offset: op.offset(),
-        }
-    }
-}
-
-impl fmt::Display for SparseOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { batch, nnz, cols, rows, stride, offset } = self;
-        write!(f, "{{{batch} {nnz} {cols} {rows} {stride} {offset}}}")
-    }
+/// The dimensions of `op`, as written in programs
+fn dims(op: &SparseMatmul) -> String {
+    let [batch, nnz, cols, rows, stride] = [op.batch(), op.nnz(), op.cols(), op.rows(), op.stride()].map(|x| x.get());
+    format!("{{{batch} {nnz} {cols} {rows} {stride} {}}}", op.offset())
 }
 
 /// An input in the encoding given by `plan`, see [`Encoded`](super::plan::Encoded)
@@ -67,17 +42,16 @@ pub struct PlannedInput<'a> {
 pub type Planned<'a> = BTreeMap<String, PlannedInput<'a>>;
 
 pub fn emit_matmul(b: &mut FnBuilder, op: &SparseMatmul, weights: &Val, indices: &Val) -> Val {
-    let op = SparseOp::from(op);
-    b.custom(&format!("{MATMUL} {} {} {op}", weights.name, indices.name), Ty::new([op.batch * op.rows], ElemTy::F32))
+    let code = format!("{MATMUL} {} {} {}", weights.name, indices.name, dims(op));
+    b.custom(&code, Ty::new([op.batch().get() * op.rows().get()], ElemTy::F32))
 }
 
 pub fn emit_bwd(b: &mut FnBuilder, ops: &[SparseMatmul], args: &[Val]) -> Val {
-    let ops = ops.iter().map(SparseOp::from).collect::<Vec<_>>();
     let mut code = MATMUL_BWD.to_string();
     for (op, pair) in ops.iter().zip(args.chunks_exact(2)) {
-        code += &format!(" {} {} {op}", pair[0].name, pair[1].name);
+        code += &format!(" {} {} {}", pair[0].name, pair[1].name, dims(op));
     }
-    b.custom(&code, Ty::new([ops[0].cols * ops[0].stride], ElemTy::F32))
+    b.custom(&code, Ty::new([ops[0].cols().get() * ops[0].stride().get()], ElemTy::F32))
 }
 
 /// A sparse operation parsed from a line of a program
@@ -85,7 +59,7 @@ pub struct SparseLine {
     result: String,
     backward: bool,
     /// The operand that isn't indices, the indices, and dimensions
-    pub parts: Vec<(String, String, SparseOp)>,
+    pub parts: Vec<(String, String, SparseMatmul)>,
 }
 
 impl SparseLine {
@@ -96,12 +70,17 @@ impl SparseLine {
             return Ok(None);
         };
 
-        let parse = |part: &str| -> Option<(String, String, SparseOp)> {
+        let parse = |part: &str| -> Option<(String, String, SparseMatmul)> {
             let (names, dims) = part.split_once(" {")?;
             let (operand, indices) = names.trim().split_once(' ')?;
             let dims = dims.split(' ').map(|x| x.parse().ok()).collect::<Option<Vec<usize>>>()?;
             let [batch, nnz, cols, rows, stride, offset] = dims[..] else { return None };
-            Some((operand.into(), indices.into(), SparseOp { batch, nnz, cols, rows, stride, offset }))
+            // `Size` panics on zero
+            if [batch, nnz, cols, rows, stride].contains(&0) {
+                return None;
+            }
+            let op = SparseMatmul::new(DType::F32, batch, rows, cols, stride, offset, nnz).ok()?;
+            Some((operand.into(), indices.into(), op))
         };
 
         let parts = args.split_terminator('}').map(parse).collect::<Option<Vec<_>>>();
@@ -113,36 +92,38 @@ impl SparseLine {
 /// Write `line` as StableHLO
 pub fn expand(b: &mut FnBuilder, line: &SparseLine, plans: &Planned<'_>) {
     let val = |name: &str, size: usize, elem: ElemTy| Val { name: name.into(), ty: Ty::new([size], elem) };
-    let input = |b: &mut FnBuilder, name: &String, op: SparseOp| match plans.get(name) {
+    let input = |b: &mut FnBuilder, name: &String, op: SparseMatmul| match plans.get(name) {
         Some(plan) => Input::Planned(plan),
-        None => Input::Dense(dense(b, op, &val(name, op.batch * op.nnz, ElemTy::I32))),
+        None => Input::Dense(dense(b, op, &val(name, op.batch().get() * op.nnz().get(), ElemTy::I32))),
     };
 
     let (operand, indices, op) = &line.parts[0];
     let out = if line.backward {
         // gradients for the same input whose rows are next to each other become one update
         let mut parts = line.parts.iter().collect::<Vec<_>>();
-        parts.sort_by_key(|(_, indices, op)| (indices, op.offset));
+        parts.sort_by_key(|(_, indices, op)| (indices, op.offset()));
 
-        let mut dw = b.splat_f32(0.0, &[op.cols, op.stride]);
+        let mut dw = b.splat_f32(0.0, &[op.cols().get(), op.stride().get()]);
         for parts in parts.chunk_by(|x, y| x.1 == y.1) {
             let input = input(b, &parts[0].1, parts[0].2);
-            for parts in parts.chunk_by(|x, y| x.2.offset + x.2.rows == y.2.offset) {
-                let grads = |(name, _, op): &&(String, String, SparseOp)| {
-                    b.reshape(&val(name, op.batch * op.rows, ElemTy::F32), &[op.batch, op.rows])
+            for parts in parts.chunk_by(|x, y| x.2.offset() + x.2.rows().get() == y.2.offset()) {
+                let grads = |(name, _, op): &&(String, String, SparseMatmul)| {
+                    let (batch, rows) = (op.batch().get(), op.rows().get());
+                    b.reshape(&val(name, batch * rows, ElemTy::F32), &[batch, rows])
                 };
                 let grads = parts.iter().map(grads).collect::<Vec<_>>();
                 let grads = b.concat(&grads.iter().collect::<Vec<_>>(), 1);
-                dw = bwd(b, dw, &input, parts[0].2.offset, &grads);
+                dw = bwd(b, dw, &input, parts[0].2.offset(), &grads);
             }
         }
-        b.reshape(&dw, &[op.cols * op.stride])
+        b.reshape(&dw, &[op.cols().get() * op.stride().get()])
     } else {
-        let weights = val(operand, op.cols * op.stride, ElemTy::F32);
-        let weights = b.reshape(&weights, &[op.cols, op.stride]);
+        let (cols, stride) = (op.cols().get(), op.stride().get());
+        let weights = val(operand, cols * stride, ElemTy::F32);
+        let weights = b.reshape(&weights, &[cols, stride]);
         let input = input(b, indices, *op);
         let out = matmul(b, *op, &weights, &input);
-        b.reshape(&out, &[op.batch * op.rows])
+        b.reshape(&out, &[op.batch().get() * op.rows().get()])
     };
 
     b.alias(&line.result, &out);
@@ -155,21 +136,22 @@ enum Input<'a> {
 }
 
 /// Count the features of each position, which end at the first invalid index.
-fn dense(b: &mut FnBuilder, op: SparseOp, indices: &Val) -> Val {
-    let shape = [op.batch, op.nnz];
+fn dense(b: &mut FnBuilder, op: SparseMatmul, indices: &Val) -> Val {
+    let (cols, nnz) = (op.cols().get(), op.nnz().get());
+    let shape = [op.batch().get(), nnz];
     let idx = b.reshape(indices, &shape);
     let zero = b.splat_i32(0, &shape);
-    let limit = b.splat_i32(op.cols as i32, &shape);
+    let limit = b.splat_i32(cols as i32, &shape);
     let lt0 = b.compare(&idx, &zero, Cmp::Lt);
     let ge = b.compare(&idx, &limit, Cmp::Ge);
     let invalid = b.op("stablehlo.or", &[&lt0, &ge], "", lt0.ty.clone());
     let pos = b.iota(&shape, 1, ElemTy::I32);
-    let end = b.splat_i32(op.nnz as i32, &shape);
+    let end = b.splat_i32(nnz as i32, &shape);
     let end = b.select(&invalid, &pos, &end);
     let end = b.reduce(&end, &[1], ReduceKind::Min);
     let end = b.broadcast_in_dim(&end, &shape, &[0]);
     let valid = b.compare(&pos, &end, Cmp::Lt);
-    let n = op.cols.next_multiple_of(128);
+    let n = cols.next_multiple_of(128);
     let none = b.splat_i32(n as i32, &shape);
     let idx = b.select(&valid, &idx, &none);
     onehot(b, &idx, n)
@@ -242,8 +224,8 @@ fn block(b: &mut FnBuilder, x: &Val, start: usize, rows: usize) -> Val {
     b.reshape(&x, &[1, rows, cols])
 }
 
-fn matmul(b: &mut FnBuilder, op: SparseOp, w: &Val, input: &Input<'_>) -> Val {
-    let SparseOp { batch, cols, rows, offset, .. } = op;
+fn matmul(b: &mut FnBuilder, op: SparseMatmul, w: &Val, input: &Input<'_>) -> Val {
+    let (batch, cols, rows, offset) = (op.batch().get(), op.cols().get(), op.rows().get(), op.offset());
 
     let p = match input {
         Input::Planned(p) => p,

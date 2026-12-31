@@ -161,7 +161,7 @@ pub struct Client {
 
 /// Owned pointers, which are destroyed when dropped
 macro_rules! handle {
-    ($name:ident, $destroy:ident, $field:ident) => {
+    ($name:ident, $destroy:ident, $field:ident, $($api:ident).+) => {
         // SAFETY: PJRT is required to be thread-safe
         unsafe impl Send for $name {}
         unsafe impl Sync for $name {}
@@ -169,17 +169,17 @@ macro_rules! handle {
         impl Drop for $name {
             fn drop(&mut self) {
                 if !self.raw.is_null() {
-                    let _ = self.api().call(&mut $destroy { $field: self.raw, ..$destroy::new() });
+                    let _ = self.$($api).+.call(&mut $destroy { $field: self.raw, ..$destroy::new() });
                 }
             }
         }
     };
 }
 
-handle!(Client, ClientDestroy, client);
-handle!(Buffer, BufferDestroy, buffer);
-handle!(Event, EventDestroy, event);
-handle!(Executable, LoadedExecutableDestroy, executable);
+handle!(Client, ClientDestroy, client, api);
+handle!(Buffer, BufferDestroy, buffer, client.api);
+handle!(Event, EventDestroy, event, client.api);
+handle!(Executable, LoadedExecutableDestroy, executable, client.api);
 
 impl Client {
     pub fn new(plugin: &Path) -> Result<Arc<Self>> {
@@ -200,10 +200,6 @@ impl Client {
         devices.sort();
         client.devices = devices.into_iter().map(|x| x.1).collect();
         Ok(Arc::new(client))
-    }
-
-    fn api(&self) -> &Api {
-        &self.api
     }
 
     pub fn num_devices(&self) -> usize {
@@ -313,10 +309,6 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    fn api(&self) -> &Api {
-        &self.client.api
-    }
-
     /// Start copying to `dst`.
     ///
     /// ### Safety
@@ -325,7 +317,7 @@ impl Buffer {
     /// returned event has completed
     pub unsafe fn copy_to_host(&self, dst: *mut c_void, bytes: usize) -> Result<Event> {
         let mut args = BufferToHostBuffer { src: self.raw, dst, dst_size: bytes, ..BufferToHostBuffer::new() };
-        self.api().call(&mut args)?;
+        self.client.api.call(&mut args)?;
         Ok(Event { client: self.client.clone(), raw: args.event })
     }
 }
@@ -337,15 +329,11 @@ pub struct Event {
 }
 
 impl Event {
-    fn api(&self) -> &Api {
-        &self.client.api
-    }
-
     pub fn wait(&self) -> Result<()> {
         if self.raw.is_null() {
             Ok(())
         } else {
-            self.api().call(&mut EventAwait { event: self.raw, ..EventAwait::new() })
+            self.client.api.call(&mut EventAwait { event: self.raw, ..EventAwait::new() })
         }
     }
 }
@@ -366,10 +354,6 @@ pub enum Arg<'a> {
 }
 
 impl Executable {
-    fn api(&self) -> &Api {
-        &self.client.api
-    }
-
     /// Launch with the given arguments for each replica, returning the outputs of each and events
     /// for when they finish. There is no need to wait for them before using the outputs or dropping
     /// the arguments.
@@ -395,7 +379,7 @@ impl Executable {
         let output_lists = outputs.iter_mut().map(|x| x.as_mut_ptr()).collect::<Vec<_>>();
         let mut events = vec![ptr::null_mut(); args.len()];
 
-        self.api().call(&mut LoadedExecutableExecute {
+        self.client.api.call(&mut LoadedExecutableExecute {
             executable: self.raw,
             options: &options,
             argument_lists: inputs.as_ptr(),

@@ -132,7 +132,6 @@ pub struct FnBuilder {
     body: String,
     prefix: &'static str,
     next: usize,
-    indent: usize,
 }
 
 impl FnBuilder {
@@ -142,7 +141,7 @@ impl FnBuilder {
 
     /// Values are named `%{prefix}1`, `%{prefix}2`, ...
     pub fn with_prefix(prefix: &'static str) -> Self {
-        Self { body: String::new(), prefix, next: 0, indent: 4 }
+        Self { body: String::new(), prefix, next: 0 }
     }
 
     fn fresh(&mut self) -> String {
@@ -151,9 +150,7 @@ impl FnBuilder {
     }
 
     pub fn line(&mut self, s: &str) {
-        for _ in 0..self.indent {
-            self.body.push(' ');
-        }
+        self.body.push_str("    ");
         self.body.push_str(s);
         self.body.push('\n');
     }
@@ -412,19 +409,14 @@ impl FnBuilder {
     // reductions & linear algebra
 
     pub fn scalar_init(&mut self, kind: ReduceKind, elem: ElemTy) -> Val {
-        match (kind, elem) {
-            (ReduceKind::Add, ElemTy::F32) => self.splat_f32(0.0, &[]),
-            (ReduceKind::Add, ElemTy::I32) => self.splat_i32(0, &[]),
-            (ReduceKind::Max, ElemTy::F32) => self.splat_f32(f32::NEG_INFINITY, &[]),
-            (ReduceKind::Max, ElemTy::I32) => self.splat_i32(i32::MIN, &[]),
-            (ReduceKind::Min, ElemTy::F32) => self.splat_f32(f32::INFINITY, &[]),
-            (ReduceKind::Min, ElemTy::I32) => self.splat_i32(i32::MAX, &[]),
-            (_, ElemTy::F16 | ElemTy::BF16) => {
-                let v = self.scalar_init(kind, ElemTy::F32);
-                self.convert(&v, elem)
-            }
-            (_, ElemTy::Pred) => panic!("Unsupported reduction type {elem}"),
-        }
+        // casts to integers saturate, giving their minimum and maximum
+        let x = match kind {
+            ReduceKind::Add => 0.0,
+            ReduceKind::Max => f64::NEG_INFINITY,
+            ReduceKind::Min => f64::INFINITY,
+        };
+        let scalar_like = Val { name: String::new(), ty: Ty::new([], elem) };
+        self.splat_like(x, &scalar_like)
     }
 
     pub fn reduce(&mut self, a: &Val, dims: &[usize], kind: ReduceKind) -> Val {

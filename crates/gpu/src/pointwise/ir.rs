@@ -28,14 +28,16 @@ impl TypeSystem for Pointwise {
     type OpData = PointwiseOp;
 }
 
+mod stablehlo;
+
 #[derive(Clone, Debug)]
 pub struct PointwiseIR {
-    pub(super) ir: IR<Pointwise>,
-    pub(super) size: Size,
-    pub(super) tid: NodeId,
-    pub(super) bufs: Vec<NodeId>,
-    pub(super) read_from: BTreeSet<NodeId>,
-    pub(super) written_to: BTreeSet<NodeId>,
+    ir: IR<Pointwise>,
+    size: Size,
+    tid: NodeId,
+    bufs: Vec<NodeId>,
+    read_from: BTreeSet<NodeId>,
+    written_to: BTreeSet<NodeId>,
     needs_zero: BTreeSet<NodeId>,
     /// The kernel is laid out around this if present, alongside its `[weights, pairs, counts]`
     sorted_bwd: Option<(SparseMatmulBwdSorted, [NodeId; 3])>,

@@ -3,7 +3,6 @@ mod generate;
 mod ir;
 mod operations;
 pub(crate) mod sparse;
-mod stablehlo;
 pub(crate) mod transforms;
 pub(crate) mod write;
 
